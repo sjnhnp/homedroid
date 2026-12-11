@@ -57,6 +57,8 @@ jobs:
   apk:
     needs: checks
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
 
@@ -150,7 +152,7 @@ jobs:
       - name: Publish GitHub Release
         if: github.event_name == 'workflow_dispatch'
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.ver.outputs.tag }}
           VERSION: ${{ steps.ver.outputs.version }}
         run: |
@@ -167,12 +169,13 @@ jobs:
           if [[ "${{ github.event.inputs.prerelease }}" == "true" ]]; then
             pre_flag+=(--prerelease)
           fi
+          notes="Signed custom build \`${TAG}\` from \`${{ github.ref_name }}\` (\`${{ github.sha }}\`). See \`SHA256SUMS\` and \`docs/UPSTREAM_MERGE_GUIDE.md\`."
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/* --clobber
           else
             gh release create "$TAG" dist/* \
               --target "${{ github.sha }}" \
               --title "Homedroid ${VERSION}" \
-              --generate-notes \
+              --notes "$notes" \
               "${pre_flag[@]}"
           fi
