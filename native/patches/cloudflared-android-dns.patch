@@ -3,7 +3,7 @@ new file mode 100644
 index 0000000..1111111
 --- /dev/null
 +++ b/edgediscovery/allregions/discovery_android.go
-@@ -0,0 +1,95 @@
+@@ -0,0 +1,119 @@
 +//go:build android
 +
 +package allregions
@@ -17,30 +17,33 @@ index 0000000..1111111
 +	"time"
 +)
 +
-+const androidSRVTimeout = 4 * time.Second
++const androidDNSTimeout = 2500 * time.Millisecond
 +
 +// Go's net.LookupSRV never uses cgo/bionic on Android; it always falls back to the pure-Go
 +// resolver which reads /etc/resolv.conf (absent on Android) and dials [::1]:53 / 127.0.0.1:53.
-+// Override netLookupSRV on Android to query the active network's DNS servers (from
-+// HOMEDROID_RESOLV_CONF) plus resilient public fallbacks before falling back to stdlib / DoT.
++// Override netLookupSRV (and provide a fallback for netLookupIP) on Android to query the active
++// network's DNS servers (from HOMEDROID_RESOLV_CONF) plus resilient public fallbacks.
 +func init() {
 +	netLookupSRV = androidLookupSRV
++	netLookupIP = androidLookupIP
++}
++
++func androidResolver(server string) *net.Resolver {
++	addr := net.JoinHostPort(server, "53")
++	return &net.Resolver{
++		PreferGo: true,
++		Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
++			var d net.Dialer
++			return d.DialContext(ctx, network, addr)
++		},
++	}
 +}
 +
 +func androidLookupSRV(service, proto, name string) (string, []*net.SRV, error) {
-+	servers := androidDNSServers(os.Getenv("HOMEDROID_RESOLV_CONF"))
 +	var lastErr error
-+	for _, server := range servers {
-+		addr := net.JoinHostPort(server, "53")
-+		r := &net.Resolver{
-+			PreferGo: true,
-+			Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
-+				var d net.Dialer
-+				return d.DialContext(ctx, network, addr)
-+			},
-+		}
-+		ctx, cancel := context.WithTimeout(context.Background(), androidSRVTimeout)
-+		cname, addrs, err := r.LookupSRV(ctx, service, proto, name)
++	for _, server := range androidDNSServers(os.Getenv("HOMEDROID_RESOLV_CONF")) {
++		ctx, cancel := context.WithTimeout(context.Background(), androidDNSTimeout)
++		cname, addrs, err := androidResolver(server).LookupSRV(ctx, service, proto, name)
 +		cancel()
 +		if err == nil && len(addrs) > 0 {
 +			return cname, addrs, nil
@@ -58,6 +61,26 @@ index 0000000..1111111
 +		return "", nil, lastErr
 +	}
 +	return cname, addrs, err
++}
++
++func androidLookupIP(host string) ([]net.IP, error) {
++	if ips, err := net.LookupIP(host); err == nil && len(ips) > 0 {
++		return ips, nil
++	} else {
++		lastErr := err
++		for _, server := range androidDNSServers(os.Getenv("HOMEDROID_RESOLV_CONF")) {
++			ctx, cancel := context.WithTimeout(context.Background(), androidDNSTimeout)
++			resolved, rerr := androidResolver(server).LookupIP(ctx, "ip", host)
++			cancel()
++			if rerr == nil && len(resolved) > 0 {
++				return resolved, nil
++			}
++			if rerr != nil {
++				lastErr = rerr
++			}
++		}
++		return nil, lastErr
++	}
 +}
 +
 +func androidDNSServers(resolvPath string) []string {
@@ -97,5 +120,6 @@ index 0000000..1111111
 +	add("1.1.1.1")
 +	add("8.8.8.8")
 +	add("223.5.5.5")
++	add("2606:4700:4700::1111")
 +	return servers
 +}

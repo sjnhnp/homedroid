@@ -114,7 +114,8 @@ jobs:
           version="${tag#v}"
           # Keep versionCode inside the 10-slot band reserved per upstream release (e.g. 12010..12019).
           offset=0
-          if [[ "$version" =~ ^${base_ver}\.([0-9]+)$ ]]; then
+          base_re="${base_ver//./\\.}"
+          if [[ "$version" =~ ^${base_re}\.([0-9]+)$ ]]; then
             n=$((10#${BASH_REMATCH[1]}))
             offset=$(( n > 9 ? 9 : n ))
           fi

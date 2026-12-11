@@ -286,36 +286,43 @@ class AppsActivity : MobileActivity() {
         val appCtx = applicationContext
         try {
             refreshWorker.execute {
-                val busy = Jobs.running
-                val title = Jobs.title
-                val error = Jobs.error
-                val last = Jobs.log.tail(1).firstOrNull()?.takeUnless { it.startsWith("──") }
-                val running = ServerService.supervisor?.daemons.orEmpty().associateBy { it.spec.name }
-                val states = cardsSnapshot.map { c ->
-                    val app = c.app
-                    val installed = apps.isInstalled(app)
-                    val off = cfg.isDisabled(app.id)
-                    // A multi-service app is as healthy as its least healthy process.
-                    val d = app.serviceNames.mapNotNull { running[it] }.maxByOrNull { it.state.severity() }
-                        ?.takeIf { app.serviceNames.all { n -> running.containsKey(n) } }
-                    val mine = busy && title?.endsWith(app.name) == true
-                    val upd = if (installed) AppUpdates.statusFor(appCtx, apps, alpine, app) else null
-                    val storageDir = cfg.storageDir(app)
-                    val suppressEulaNotice = app.id == "minecraft" && installed && MinecraftCore.isEulaAccepted(alpine.root, storageDir)
-                    val problem = if (installed && !off && d?.state == Supervisor.State.BACKOFF) lastError(d) else ""
-                    val updateWarn = if (installed && upd?.status == AppUpdatesCore.STATUS_ERROR) {
-                        "Couldn't check for updates: ${upd.error ?: "check failed"}"
-                    } else ""
-                    val note = if (installed && d != null && !suppressEulaNotice) notice(app, d) else ""
-                    val setupVisible = SetupNoticeCore.visible(app.setupNotice, installed, apps.dataDir(app))
-                    val loginPending = installed && !off && d?.state == Supervisor.State.RUNNING &&
-                        AppAuth.statusFor(apps, app)?.pending == true
-                    CardState(c, installed, off, d, mine, upd, problem, updateWarn, note, setupVisible, storageDir, loginPending)
-                }
-                val checking = AppUpdates.checking
-                runOnUiThread {
-                    refreshing = false
-                    if (!isFinishing && !isDestroyed) applyRefresh(states, busy, title, error, last, checking)
+                var result: Triple<List<CardState>, Triple<Boolean, String?, String?>, Pair<String?, Boolean>>? = null
+                try {
+                    val busy = Jobs.running
+                    val title = Jobs.title
+                    val error = Jobs.error
+                    val last = Jobs.log.tail(1).firstOrNull()?.takeUnless { it.startsWith("──") }
+                    val running = ServerService.supervisor?.daemons.orEmpty().associateBy { it.spec.name }
+                    val states = cardsSnapshot.map { c ->
+                        val app = c.app
+                        val installed = apps.isInstalled(app)
+                        val off = cfg.isDisabled(app.id)
+                        // A multi-service app is as healthy as its least healthy process.
+                        val d = app.serviceNames.mapNotNull { running[it] }.maxByOrNull { it.state.severity() }
+                            ?.takeIf { app.serviceNames.all { n -> running.containsKey(n) } }
+                        val mine = busy && title?.endsWith(app.name) == true
+                        val upd = if (installed) AppUpdates.statusFor(appCtx, apps, alpine, app) else null
+                        val storageDir = cfg.storageDir(app)
+                        val suppressEulaNotice = app.id == "minecraft" && installed && MinecraftCore.isEulaAccepted(alpine.root, storageDir)
+                        val problem = if (installed && !off && d?.state == Supervisor.State.BACKOFF) lastError(d) else ""
+                        val updateWarn = if (installed && upd?.status == AppUpdatesCore.STATUS_ERROR) {
+                            "Couldn't check for updates: ${upd.error ?: "check failed"}"
+                        } else ""
+                        val note = if (installed && d != null && !suppressEulaNotice) notice(app, d) else ""
+                        val setupVisible = SetupNoticeCore.visible(app.setupNotice, installed, apps.dataDir(app))
+                        val loginPending = installed && !off && d?.state == Supervisor.State.RUNNING &&
+                            AppAuth.statusFor(apps, app)?.pending == true
+                        CardState(c, installed, off, d, mine, upd, problem, updateWarn, note, setupVisible, storageDir, loginPending)
+                    }
+                    result = Triple(states, Triple(busy, title, error), last to AppUpdates.checking)
+                } finally {
+                    val r = result
+                    runOnUiThread {
+                        refreshing = false
+                        if (r != null && !isFinishing && !isDestroyed) {
+                            applyRefresh(r.first, r.second.first, r.second.second, r.second.third, r.third.first, r.third.second)
+                        }
+                    }
                 }
             }
         } catch (_: java.util.concurrent.RejectedExecutionException) {

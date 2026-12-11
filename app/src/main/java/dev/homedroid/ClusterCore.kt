@@ -39,12 +39,18 @@ import javax.net.ssl.X509TrustManager
  * empty file.
  */
 fun writeDurably(file: File, bytes: ByteArray): Boolean {
-    val tmp = File(file.path + ".tmp")
+    val parent = (file.parentFile ?: File(".")).also { it.mkdirs() }
+    val tmp = try {
+        Files.createTempFile(parent.toPath(), file.name + ".", ".tmp").toFile()
+    } catch (_: IOException) {
+        return false
+    }
     return try {
         FileOutputStream(tmp).use { it.write(bytes); it.fd.sync() }
         Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
         true
     } catch (_: IOException) {
+        runCatching { tmp.delete() }
         false
     }
 }

@@ -219,6 +219,7 @@ class Alpine(private val ctx: Context, private val paths: Paths) {
 
     /** Rewrites config that depends on the current network and app paths. */
     fun refresh() {
+        writeHostResolvConf()
         prepareRootfs(root)
         File(meta, "proc").mkdirs()
         for ((name, content) in FAKE_PROC) File(meta, "proc/$name").writeText(content)
@@ -314,7 +315,7 @@ class Alpine(private val ctx: Context, private val paths: Paths) {
     }
 
     /** Writes the host resolv.conf from Android's active network DNS (even before Alpine is installed). */
-    fun writeHostResolvConf() {
+    fun writeHostResolvConf() = synchronized(HOST_RESOLV_LOCK) {
         paths.resolvConf.parentFile?.mkdirs()
         writeDurably(paths.resolvConf, DnsConfig.resolvConf(dnsServers()).toByteArray())
     }
@@ -374,6 +375,7 @@ class Alpine(private val ctx: Context, private val paths: Paths) {
     }
 
     companion object {
+        private val HOST_RESOLV_LOCK = Any()
         private const val BRANCH = "3.24"
         private const val VERSION = "3.24.2"
         private val MINIROOTFS_SHA256 = mapOf(

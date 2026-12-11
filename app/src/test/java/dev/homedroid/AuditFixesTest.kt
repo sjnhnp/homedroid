@@ -2,11 +2,15 @@ package dev.homedroid
 
 import org.json.JSONObject
 import org.junit.Assert.*
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.File
 import java.io.IOException
 
 /** Regression tests for security and reliability audit fixes, isolated for clean upstream merges. */
 class AuditFixesTest {
+    @Rule @JvmField val tmp = TemporaryFolder()
     @Test fun domainsRejectBacktickAndBraceHeaderInjection() {
         val base = JSONObject()
             .put("host", "a.example.com")
@@ -114,5 +118,20 @@ class AuditFixesTest {
         val schema = JSONObject().put("properties", JSONObject().put("id", JSONObject().put("type", "string").put("pattern", "^[a-z0-9]{1,20}$")))
         assertNull(McpCore.validate(schema, JSONObject().put("id", "abc123")))
         assertNotNull(McpCore.validate(schema, JSONObject().put("id", "abc123\n")))
+    }
+
+    @Test fun writeDurablyLeavesNoTempFilesUnderConcurrency() {
+        val dir = tmp.newFolder("durable")
+        val target = File(dir, "resolv.conf")
+        val threads = (0 until 8).map { idx ->
+            Thread {
+                repeat(15) { iter ->
+                    assertTrue(writeDurably(target, "nameserver 1.1.1.1 # $idx-$iter\n".toByteArray()))
+                }
+            }.apply { start() }
+        }
+        threads.forEach { it.join(5_000) }
+        assertTrue(target.isFile)
+        assertEquals(listOf("resolv.conf"), dir.listFiles()?.map { f -> f.name })
     }
 }

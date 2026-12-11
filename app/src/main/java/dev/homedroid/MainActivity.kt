@@ -441,6 +441,8 @@ class MainActivity : MobileActivity() {
         }
         lastTouch = SystemClock.elapsedRealtime()
         refresh(); sampleVitals()
+        ui.removeCallbacks(tick)
+        ui.postDelayed(tick, 2000L)
     }
     override fun onDestroy() { worker.shutdownNow(); super.onDestroy() }
 
