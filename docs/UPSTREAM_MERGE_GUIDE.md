@@ -37,7 +37,8 @@ git fetch upstream
 | `app/src/main/java/dev/homedroid/Oci.kt` | `S-01`, `S-07`, `S-27` | 1) `requireDigest` 校验所有 `sha256:` 格式；2) `fetchJson` 校验 `@sha256:` 清单、架构清单及 `configDigest` 摘要；3) 重定向与 `token()` 强制 `https://`、URL 编码并关闭连接；4) 失败清理 `.partial` 并原子替换 `.old` 回滚；5) 限制尾部排空字节数。 | `KEEP` |
 | `app/src/main/java/dev/homedroid/LlamaRuntime.kt` | `S-08` | 独立临时文件 `File.createTempFile`（消除 TOCTOU）、伴生锁 `INSTALL_LOCK`、`MAX_RUNTIME_BYTES` 下载上限、不跟随符号链接清理、替换失败回滚 `runtime.old`。 | `KEEP` |
 | `app/src/main/java/dev/homedroid/Alpine.kt` & `AlpineTrustCore.kt` | `S-12`, `S-18`, `B-28` | 1) `MINIROOTFS_SHA256` 内置 3 架构官方校验和；2) `isApkMirrorTlsError` 防止外部 `wget`/`uv` TLS 失败永久降级 `/etc/apk/repositories`；3) `shellQuote` 保护含空格路径；4) `removeTree` 使用 `NOFOLLOW_LINKS` 清理悬空符号链接；5) 总是 `disconnect()`。 | **`ADAPT`**（若上游升级 `VERSION`，必须同步更新 `MINIROOTFS_SHA256`） |
-| `app/src/main/java/dev/homedroid/Updater.kt` | `B-13`, `B-14` | `ours.isNotEmpty() && theirs == ours`、`finally` 删 `update.apk`、512 MB 下载上限、锁内赋值 `total`、`CHECK_LOCK`、SemVer 预发布逐段比较。 | `KEEP` |
+| `app/src/main/java/dev/homedroid/Updater.kt` | `B-13`, `B-14`, `FORK` | `REPO = "sjnhnp/homedroid"`（让内置更新器检测个人 Fork 的已签名 Release）；`ours.isNotEmpty() && theirs == ours`、`finally` 删 `update.apk`、512 MB 下载上限、锁内赋值 `total`、`CHECK_LOCK`、SemVer 预发布逐段比较。 | `KEEP` |
+| `.github/workflows/build.yml` & `app/build.gradle.kts` | `FORK-RELEASE` | `build.yml` 移除 Artifacts，改为在 `workflow_dispatch` 时强制校验 4 个签名 Secret（`HOMEDROID_KEYSTORE_*`）、注入 `-PhomedroidVersionName`/`-PhomedroidVersionCode` 并直接发布到 GitHub Release（含 `SHA256SUMS`）；`app/build.gradle.kts` 保留上游原版 `versionCode`/`versionName` 行，仅在下方追加可选属性覆盖行。 | `KEEP`（上游升级 `versionCode`/`versionName` 时直接接受上游版本号，保留下方 2 行覆盖与 `build.yml` Release 发布逻辑） |
 | `app/src/main/java/dev/homedroid/AppArchive.kt` | `S-19` | 禁止根目录符号链接、`'D'` 条目拒绝符号链接、最大字节/条目限制。 | `KEEP` |
 | `app/src/main/java/dev/homedroid/AppUpdates.kt` & `AppUpdatesCore.kt` | `B-13` | `generation` 防旧检查覆盖新缓存、`recheckRequested`、`APK_LOCK`；PEP 440 epoch / pre / post / dev 正确排序并校验 `releases[infoVer]` 文件兼容性。 | `KEEP` |
 | `app/src/main/res/xml/network_security_config.xml` & `AndroidManifest.xml` | `S-07` | 对 GitHub / Alpine / PyPI / GHCR / Docker / PaperMC / Home Assistant 公共域名强制禁用明文 HTTP，同时保留局域网/Loopback 明文兼容。 | `KEEP` |
@@ -142,23 +143,30 @@ git push origin custom/audit-fixes
 
 ---
 
-## 5. 手动使用 Fork 的 GitHub Actions 编译 APK
+## 5. 手动使用 Fork 的 GitHub Actions 编译并发布签名 Release
 
-本仓库的 `.github/workflows/build.yml` 已原生支持 `workflow_dispatch`（手动触发），会在 Ubuntu Runner 上自动完成：
+本仓库的 `.github/workflows/build.yml` 已改造为**不使用 Artifacts**，在手动触发（`workflow_dispatch`）时自动完成：
 - `checks` 任务：运行 `node --test tests/*.test.cjs` 与 `./gradlew testDebugUnitTest lintDebug`；
-- `apk` 任务：使用 Android NDK 30 + Go 编译 `sshd`、`caddy`、`cloudflared`、`tailscaled`、`proot`、`ffmpeg`（`arm64-v8a` 与 `armeabi-v7a`），执行 `./gradlew assembleRelease`，并上传名为 **`homedroid-apks`** 的构建产物（含分架构 APK 与 `universal` APK）。
+- `apk` 任务（依赖 `checks` 通过）：使用 Android NDK 30 + Go 编译原生组件（`arm64-v8a` 与 `armeabi-v7a`），从仓库 `Settings -> Secrets and variables -> Actions` 读取固定签名密钥完成 Release 签名（若密钥缺失会直接失败，杜绝误发 debug 签名包），并直接发布为 **GitHub Release**（附带 `homedroid-<version>-arm64-v8a.apk`、`homedroid-<version>-armeabi-v7a.apk`、`homedroid-<version>-universal.apk` 与 `SHA256SUMS`）。
 
-### 方式 A：在 GitHub 网页手动触发（推荐）
-1. 打开 `https://github.com/sjnhnp/homedroid/actions/workflows/build.yml`；
-2. 点击右上角 **Run workflow**；
-3. **Use workflow from** 下拉框选择 **`custom/audit-fixes`**；
-4. 点击绿色的 **Run workflow** 开始编译；
-5. 等待 `checks` 与 `apk` 全部变绿后，进入该次 Run 页面底部 **Artifacts**，下载 **`homedroid-apks`** 解压即可得到 APK（现代手机优先安装 `app-arm64-v8a-release.apk`）。
+### 已配置的签名密钥（支持直接覆盖升级、免卸载重装）
+- 仓库 `Settings -> Secrets and variables -> Actions` 中已配置 4 个固定签名 Secret：`HOMEDROID_KEYSTORE_B64`、`HOMEDROID_KEYSTORE_PASSWORD`、`HOMEDROID_KEY_ALIAS`、`HOMEDROID_KEY_PASSWORD`。
+- 本地原始密钥备份位于项目根目录（已被 `.gitignore` 严格忽略，不会提交到 Git）：`homedroid-release.jks` 与 `keystore.properties`（请妥善另行备份到密码管理器或网盘，丢失后将无法覆盖安装旧版）。
+- `Updater.kt` 已指向 `sjnhnp/homedroid`，安装本 Fork 签名 APK 后，后续在网页端 Dashboard 也可直接检测并一键覆盖更新到自己发布的新 Release。
 
-### 方式 B：命令行手动触发（需已登录 `gh` 或提供 PAT）
+### 首次开启与手动触发步骤
+1. **首次开启（每个 Fork 仅需点一次）**：打开 `https://github.com/sjnhnp/homedroid/actions`，点击绿色按钮 **"I understand my workflows, go ahead and enable them"**。
+2. **手动触发构建**：
+   - 打开 `https://github.com/sjnhnp/homedroid/actions/workflows/build.yml`；
+   - 点击右上角 **Run workflow**；
+   - **Use workflow from** 选择 **`custom/audit-fixes`**；
+   - `tag` 可留空（默认自动生成 `v<baseVersion>.<run_number>`，例如 `v1.2.1.1`、`v1.2.1.2`），也可手填版本号（如 `v1.2.1.1`）；
+   - 点击 **Run workflow** 等待 `checks` 与 `apk` 全部变绿。
+3. **下载 APK**：直接打开 `https://github.com/sjnhnp/homedroid/releases` 下载最新 Release 中的 `homedroid-<version>-arm64-v8a.apk`（现代手机首选）即可安装，后续更新全部直接覆盖安装无需卸载。
+
+### 命令行手动触发（可选）
 ```bash
 gh workflow run build.yml --repo sjnhnp/homedroid --ref custom/audit-fixes
+# 或指定自定义 tag：
+gh workflow run build.yml --repo sjnhnp/homedroid --ref custom/audit-fixes -f tag=v1.2.1.1
 ```
-
-> [!TIP]
-> **关于 APK 签名**：`build.yml` 未配置自有密钥时会用 Android debug 密钥签名（完全可直接安装使用，且每次 GitHub Actions 若未配置固定 keystore，跨机器重新生成的 debug key 可能不同导致覆盖安装需先卸载）。如果你希望长期平滑覆盖升级自己构建的版本，可在 Fork 的 `Settings -> Secrets and variables -> Actions` 中配置 `HOMEDROID_KEYSTORE_B64`、`HOMEDROID_KEYSTORE_PASSWORD`、`HOMEDROID_KEY_ALIAS`、`HOMEDROID_KEY_PASSWORD`（并在 `build.yml` 或 `release.yml` 中注入）。

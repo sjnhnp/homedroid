@@ -5,6 +5,19 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v1.2.1.1; leave empty for v<baseVersion>.<run_number>)"
+        required: false
+        type: string
+      prerelease:
+        description: "Mark GitHub Release as pre-release"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
 
 # A newer push to the same PR supersedes the running build; main keeps every run.
 concurrency:
@@ -42,6 +55,7 @@ jobs:
         run: ./gradlew testDebugUnitTest lintDebug
 
   apk:
+    needs: checks
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -88,10 +102,76 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v4
 
-      - name: Build APKs
-        run: ./gradlew assembleRelease
+      - name: Resolve release tag and version
+        id: ver
+        run: |
+          base_ver=$(sed -nE 's/^[[:space:]]*versionName[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' app/build.gradle.kts | head -1)
+          base_code=$(sed -nE 's/^[[:space:]]*versionCode[[:space:]]*=[[:space:]]*([0-9]+).*/\1/p' app/build.gradle.kts | head -1)
+          tag="${{ github.event.inputs.tag }}"
+          if [[ -z "$tag" ]]; then
+            tag="v${base_ver}.${{ github.run_number }}"
+          fi
+          version="${tag#v}"
+          # Keep versionCode inside the 10-slot band reserved per upstream release (e.g. 12010..12019).
+          offset=0
+          if [[ "$version" =~ ^${base_ver}\.([0-9]+)$ ]]; then
+            n=$((10#${BASH_REMATCH[1]}))
+            offset=$(( n > 9 ? 9 : n ))
+          fi
+          vcode=$(( base_code + offset ))
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "vcode=$vcode" >> "$GITHUB_OUTPUT"
+          echo "Resolved release tag=$tag versionName=$version versionCode=$vcode"
 
-      - uses: actions/upload-artifact@v4
-        with:
-          name: homedroid-apks
-          path: app/build/outputs/apk/release/*.apk
+      - name: Build signed APKs
+        env:
+          HOMEDROID_KEYSTORE_B64: ${{ secrets.HOMEDROID_KEYSTORE_B64 }}
+          HOMEDROID_KEYSTORE_PASSWORD: ${{ secrets.HOMEDROID_KEYSTORE_PASSWORD }}
+          HOMEDROID_KEY_ALIAS: ${{ secrets.HOMEDROID_KEY_ALIAS }}
+          HOMEDROID_KEY_PASSWORD: ${{ secrets.HOMEDROID_KEY_PASSWORD }}
+        run: |
+          extra_args=()
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            test -n "$HOMEDROID_KEYSTORE_B64" || { echo "HOMEDROID_KEYSTORE_B64 secret is missing" >&2; exit 1; }
+            test -n "$HOMEDROID_KEYSTORE_PASSWORD" || { echo "HOMEDROID_KEYSTORE_PASSWORD secret is missing" >&2; exit 1; }
+            test -n "$HOMEDROID_KEY_ALIAS" || { echo "HOMEDROID_KEY_ALIAS secret is missing" >&2; exit 1; }
+            test -n "$HOMEDROID_KEY_PASSWORD" || { echo "HOMEDROID_KEY_PASSWORD secret is missing" >&2; exit 1; }
+            extra_args+=("-PhomedroidVersionName=${{ steps.ver.outputs.version }}" "-PhomedroidVersionCode=${{ steps.ver.outputs.vcode }}")
+          fi
+          if [[ -n "$HOMEDROID_KEYSTORE_B64" ]]; then
+            printf '%s' "$HOMEDROID_KEYSTORE_B64" | tr -d '\r\n ' | base64 -d > "$RUNNER_TEMP/release.jks"
+            export HOMEDROID_KEYSTORE="$RUNNER_TEMP/release.jks"
+            trap 'rm -f "$RUNNER_TEMP/release.jks"' EXIT
+          fi
+          ./gradlew assembleRelease "${extra_args[@]}"
+
+      - name: Publish GitHub Release
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.ver.outputs.tag }}
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          mkdir -p dist
+          for abi in $ABIS universal; do
+            apk="app/build/outputs/apk/release/app-${abi}-release.apk"
+            if [[ -f "$apk" ]]; then
+              cp "$apk" "dist/homedroid-${VERSION}-${abi}.apk"
+            fi
+          done
+          (cd dist && sha256sum *.apk > SHA256SUMS)
+          ls -lh dist
+          pre_flag=()
+          if [[ "${{ github.event.inputs.prerelease }}" == "true" ]]; then
+            pre_flag+=(--prerelease)
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* \
+              --target "${{ github.sha }}" \
+              --title "Homedroid ${VERSION}" \
+              --generate-notes \
+              "${pre_flag[@]}"
+          fi

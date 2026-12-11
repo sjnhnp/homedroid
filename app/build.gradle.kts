@@ -44,6 +44,8 @@ android {
         // Reserve ten Android version codes per release (1.2.1 = 12010, 0.9.9 = 9090).
         versionCode = 12010
         versionName = "1.2.1"
+        providers.gradleProperty("homedroidVersionCode").orNull?.toIntOrNull()?.let { versionCode = it }
+        providers.gradleProperty("homedroidVersionName").orNull?.takeIf { it.isNotBlank() }?.let { versionName = it }
         testInstrumentationRunner = "dev.homedroid.CameraHardwareTest"
     }
 
