@@ -75,7 +75,10 @@ object Services {
             Spec(
                 "cloudflared",
                 listOf(p.exe("cloudflared"), "tunnel", "--no-autoupdate", "run"),
-                mapOf("TUNNEL_TOKEN" to c.tunnelToken),
+                mapOf(
+                    "TUNNEL_TOKEN" to c.tunnelToken,
+                    "HOMEDROID_RESOLV_CONF" to p.resolvConf.path,
+                ),
             )
         )
         if (c.tailscaleEnabled) add(Tailscale(p, c).spec())

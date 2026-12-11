@@ -28,6 +28,8 @@ class Paths(ctx: Context) {
     val terminalSocket = File(root, "run/terminal.sock")
     /** Caddy snippets Homedroid manages, imported at the end of [caddyfile]. */
     val caddyDir = File(etc, "Caddyfile.d")
+    /** Host resolv.conf kept in sync with Android's active network DNS (used by cloudflared SRV lookups). */
+    val resolvConf = File(etc, "resolv.conf")
     val hostKey = File(etc, "ssh_host_ed25519_key")
     val authorizedKeys = File(home, ".ssh/authorized_keys")
     /** One JSON line per SSH or web terminal session, written by sshd. */

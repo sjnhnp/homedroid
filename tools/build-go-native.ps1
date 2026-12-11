@@ -45,6 +45,7 @@ foreach ($src in $sources) {
     Push-Location $src.Dir
     try {
         if ($src.Name -eq 'caddy') { Apply-Patch "$projectRoot/native/patches/caddy-cel-v2.patch" 'Caddy CEL compatibility' }
+        if ($src.Name -eq 'cloudflared') { Apply-Patch "$projectRoot/native/patches/cloudflared-android-dns.patch" 'Cloudflared Android SRV DNS' }
         if ($src.Name -eq 'tailscaled') {
             Apply-Patch "$projectRoot/native/patches/tailscale-local-port-map.patch" 'Tailscale local port map'
             Apply-Patch "$projectRoot/native/patches/tailscale-android-interfaces.patch" 'Tailscale Android interface fallback'

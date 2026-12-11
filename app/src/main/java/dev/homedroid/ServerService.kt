@@ -194,6 +194,7 @@ class ServerService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
     private var multicastLock: WifiManager.MulticastLock? = null
+    private var netCallback: android.net.ConnectivityManager.NetworkCallback? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -228,6 +229,20 @@ class ServerService : Service() {
             }
         }
         current = this
+        val cm = getSystemService(android.net.ConnectivityManager::class.java)
+        val cb = object : android.net.ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: android.net.Network) {
+                runCatching { scheduler.execute { runCatching { Alpine(this@ServerService, Paths(this@ServerService)).writeHostResolvConf() } } }
+            }
+            override fun onLinkPropertiesChanged(network: android.net.Network, lp: android.net.LinkProperties) {
+                runCatching { scheduler.execute { runCatching { Alpine(this@ServerService, Paths(this@ServerService)).writeHostResolvConf() } } }
+            }
+        }
+        try {
+            cm.registerDefaultNetworkCallback(cb)
+            netCallback = cb
+        } catch (_: Exception) {
+        }
         // IPCam comes back if it was armed when the server last stopped.
         val process = android.app.ActivityManager.RunningAppProcessInfo()
         android.app.ActivityManager.getMyMemoryState(process)
@@ -281,6 +296,10 @@ class ServerService : Service() {
     }
 
     override fun onDestroy() {
+        netCallback?.let { cb ->
+            runCatching { getSystemService(android.net.ConnectivityManager::class.java).unregisterNetworkCallback(cb) }
+            netCallback = null
+        }
         DockLauncher.unregister(this)
         stopping = true
         active = false
@@ -325,6 +344,7 @@ class ServerService : Service() {
     }
 
     private fun refreshAlpine(paths: Paths, alpine: Alpine) {
+        runCatching { alpine.writeHostResolvConf() }
         if (!alpine.installed) return
         alpine.refresh()
         val apps = Apps(this, paths)

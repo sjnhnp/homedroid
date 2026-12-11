@@ -313,6 +313,12 @@ class Alpine(private val ctx: Context, private val paths: Paths) {
         shim.setExecutable(true, false)
     }
 
+    /** Writes the host resolv.conf from Android's active network DNS (even before Alpine is installed). */
+    fun writeHostResolvConf() {
+        paths.resolvConf.parentFile?.mkdirs()
+        writeDurably(paths.resolvConf, DnsConfig.resolvConf(dnsServers()).toByteArray())
+    }
+
     private fun dnsServers(): List<String> {
         val custom = DnsConfig.parseCustom(Config(ctx).appsDns).orEmpty()
         val cm = ctx.getSystemService(ConnectivityManager::class.java)

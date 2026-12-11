@@ -1,0 +1,101 @@
+diff --git a/edgediscovery/allregions/discovery_android.go b/edgediscovery/allregions/discovery_android.go
+new file mode 100644
+index 0000000..1111111
+--- /dev/null
++++ b/edgediscovery/allregions/discovery_android.go
+@@ -0,0 +1,95 @@
++//go:build android
++
++package allregions
++
++import (
++	"bufio"
++	"context"
++	"net"
++	"os"
++	"strings"
++	"time"
++)
++
++const androidSRVTimeout = 4 * time.Second
++
++// Go's net.LookupSRV never uses cgo/bionic on Android; it always falls back to the pure-Go
++// resolver which reads /etc/resolv.conf (absent on Android) and dials [::1]:53 / 127.0.0.1:53.
++// Override netLookupSRV on Android to query the active network's DNS servers (from
++// HOMEDROID_RESOLV_CONF) plus resilient public fallbacks before falling back to stdlib / DoT.
++func init() {
++	netLookupSRV = androidLookupSRV
++}
++
++func androidLookupSRV(service, proto, name string) (string, []*net.SRV, error) {
++	servers := androidDNSServers(os.Getenv("HOMEDROID_RESOLV_CONF"))
++	var lastErr error
++	for _, server := range servers {
++		addr := net.JoinHostPort(server, "53")
++		r := &net.Resolver{
++			PreferGo: true,
++			Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
++				var d net.Dialer
++				return d.DialContext(ctx, network, addr)
++			},
++		}
++		ctx, cancel := context.WithTimeout(context.Background(), androidSRVTimeout)
++		cname, addrs, err := r.LookupSRV(ctx, service, proto, name)
++		cancel()
++		if err == nil && len(addrs) > 0 {
++			return cname, addrs, nil
++		}
++		if err != nil {
++			lastErr = err
++		}
++	}
++	// Last resort: try stdlib default (works if a rooted phone provides a local :53 resolver).
++	cname, addrs, err := net.LookupSRV(service, proto, name)
++	if err == nil && len(addrs) > 0 {
++		return cname, addrs, nil
++	}
++	if lastErr != nil {
++		return "", nil, lastErr
++	}
++	return cname, addrs, err
++}
++
++func androidDNSServers(resolvPath string) []string {
++	var servers []string
++	seen := make(map[string]struct{})
++	add := func(raw string) {
++		s := strings.TrimSpace(raw)
++		if s == "" {
++			return
++		}
++		ip := net.ParseIP(s)
++		if ip == nil || ip.IsLoopback() || ip.IsUnspecified() || ip.IsLinkLocalUnicast() {
++			return
++		}
++		if _, ok := seen[s]; ok {
++			return
++		}
++		seen[s] = struct{}{}
++		servers = append(servers, s)
++	}
++	if resolvPath != "" {
++		if f, err := os.Open(resolvPath); err == nil {
++			sc := bufio.NewScanner(f)
++			for sc.Scan() {
++				line := strings.TrimSpace(sc.Text())
++				if idx := strings.IndexAny(line, "#;"); idx >= 0 {
++					line = strings.TrimSpace(line[:idx])
++				}
++				fields := strings.Fields(line)
++				if len(fields) >= 2 && fields[0] == "nameserver" {
++					add(fields[1])
++				}
++			}
++			_ = f.Close()
++		}
++	}
++	add("1.1.1.1")
++	add("8.8.8.8")
++	add("223.5.5.5")
++	return servers
++}
