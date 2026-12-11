@@ -60,12 +60,19 @@ class DeployOps(private val ctx: Context, private val paths: Paths) {
             throw e
         }
         val dir = File(alpine.root, "srv/${d.id}")
+        val prev = File(meta, "${d.id}.prev")
+        alpine.removeGuestHost(prev)
         for (keep in listOf("node_modules", ".venv")) {
             val old = File(dir, keep)
             if (old.isDirectory && !File(staged, keep).exists()) old.renameTo(File(staged, keep))
         }
-        alpine.removeGuestHost(dir)
-        if (!staged.renameTo(dir)) throw IOException("Couldn't move the project into place")
+        val hadPrev = dir.exists() && dir.renameTo(prev)
+        if (!hadPrev && dir.exists()) alpine.removeGuestHost(dir)
+        if (!staged.renameTo(dir)) {
+            if (hadPrev) prev.renameTo(dir)
+            throw IOException("Couldn't move the project into place")
+        }
+        alpine.removeGuestHost(prev)
         val digest = MessageDigest.getInstance("SHA-256")
         artifact.inputStream().use { input ->
             val buf = ByteArray(1 shl 16)

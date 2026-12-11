@@ -199,9 +199,11 @@ class Config(ctx: Context) {
     var dashboardPassword: String
         // An unreadable one is not replaced: no password matches "" until the keystore recovers
         // or the user sets a new password on the phone.
-        get() = secrets.get("dashboard_password")
-            ?: if (secrets.unreadable("dashboard_password")) "" else randomPassword().also { secrets.put("dashboard_password", it) }
-        set(value) = secrets.put("dashboard_password", value)
+        get() = synchronized(SECRET_INIT_LOCK) {
+            secrets.get("dashboard_password")
+                ?: if (secrets.unreadable("dashboard_password")) "" else randomPassword().also { secrets.put("dashboard_password", it) }
+        }
+        set(value) = synchronized(SECRET_INIT_LOCK) { secrets.put("dashboard_password", value) }
 
     private fun randomPassword(): String {
         val alphabet = "abcdefghijkmnpqrstuvwxyz23456789"
@@ -232,9 +234,11 @@ class Config(ctx: Context) {
 
     /** The MCP clients' bearer token, made on first use. */
     var mcpToken: String
-        get() = secrets.get("mcp_token")
-            ?: if (secrets.unreadable("mcp_token")) "" else McpCore.newToken().also { secrets.put("mcp_token", it) }
-        set(v) = secrets.put("mcp_token", v)
+        get() = synchronized(SECRET_INIT_LOCK) {
+            secrets.get("mcp_token")
+                ?: if (secrets.unreadable("mcp_token")) "" else McpCore.newToken().also { secrets.put("mcp_token", it) }
+        }
+        set(v) = synchronized(SECRET_INIT_LOCK) { secrets.put("mcp_token", v) }
 
     val dashboardPort: Int get() = 8800
 
@@ -253,6 +257,7 @@ class Config(ctx: Context) {
     val webPort: Int get() = 8080
 
     companion object {
+        private val SECRET_INIT_LOCK = Any()
         const val DEFAULT_SSH_PORT = 8022
 
         /** Ports an app may listen on, minus the ones Homedroid itself uses. */

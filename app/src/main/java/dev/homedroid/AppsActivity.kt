@@ -48,6 +48,8 @@ class AppsActivity : MobileActivity() {
     private val noNewlines = InputFilter { source, _, _, _, _, _ -> source.replace(Regex("[\\r\\n]+"), " ") }
 
     private val ui = Handler(Looper.getMainLooper())
+    private val refreshWorker = java.util.concurrent.Executors.newSingleThreadExecutor { r -> Thread(r, "apps-refresh").apply { isDaemon = true } }
+    @Volatile private var refreshing = false
     private val tick = object : Runnable {
         override fun run() { refresh(); ui.postDelayed(this, 1000) }
     }
@@ -151,6 +153,11 @@ class AppsActivity : MobileActivity() {
     override fun onPause() {
         ui.removeCallbacks(tick)
         super.onPause()
+    }
+
+    override fun onDestroy() {
+        refreshWorker.shutdownNow()
+        super.onDestroy()
     }
 
     private fun card(app: AppDef, index: Int): View {
@@ -257,24 +264,87 @@ class AppsActivity : MobileActivity() {
         noMatches.setVisibleIfChanged(query.isNotEmpty() && cards.none { it.view.visibility == View.VISIBLE })
     }
 
+    private class CardState(
+        val card: Card,
+        val installed: Boolean,
+        val off: Boolean,
+        val daemon: Supervisor.Daemon?,
+        val mine: Boolean,
+        val upd: AppUpdatesCore.UpdateInfo?,
+        val problem: String,
+        val updateWarn: String,
+        val note: String,
+        val setupVisible: Boolean,
+        val storageDir: String?,
+        val loginPending: Boolean,
+    )
+
     private fun refresh() {
-        val busy = Jobs.running
-        val running = ServerService.supervisor?.daemons.orEmpty().associateBy { it.spec.name }
+        if (refreshing) return
+        refreshing = true
+        val cardsSnapshot = cards.toList()
+        val appCtx = applicationContext
+        try {
+            refreshWorker.execute {
+                val busy = Jobs.running
+                val title = Jobs.title
+                val error = Jobs.error
+                val last = Jobs.log.tail(1).firstOrNull()?.takeUnless { it.startsWith("──") }
+                val running = ServerService.supervisor?.daemons.orEmpty().associateBy { it.spec.name }
+                val states = cardsSnapshot.map { c ->
+                    val app = c.app
+                    val installed = apps.isInstalled(app)
+                    val off = cfg.isDisabled(app.id)
+                    // A multi-service app is as healthy as its least healthy process.
+                    val d = app.serviceNames.mapNotNull { running[it] }.maxByOrNull { it.state.severity() }
+                        ?.takeIf { app.serviceNames.all { n -> running.containsKey(n) } }
+                    val mine = busy && title?.endsWith(app.name) == true
+                    val upd = if (installed) AppUpdates.statusFor(appCtx, apps, alpine, app) else null
+                    val storageDir = cfg.storageDir(app)
+                    val suppressEulaNotice = app.id == "minecraft" && installed && MinecraftCore.isEulaAccepted(alpine.root, storageDir)
+                    val problem = if (installed && !off && d?.state == Supervisor.State.BACKOFF) lastError(d) else ""
+                    val updateWarn = if (installed && upd?.status == AppUpdatesCore.STATUS_ERROR) {
+                        "Couldn't check for updates: ${upd.error ?: "check failed"}"
+                    } else ""
+                    val note = if (installed && d != null && !suppressEulaNotice) notice(app, d) else ""
+                    val setupVisible = SetupNoticeCore.visible(app.setupNotice, installed, apps.dataDir(app))
+                    val loginPending = installed && !off && d?.state == Supervisor.State.RUNNING &&
+                        AppAuth.statusFor(apps, app)?.pending == true
+                    CardState(c, installed, off, d, mine, upd, problem, updateWarn, note, setupVisible, storageDir, loginPending)
+                }
+                val checking = AppUpdates.checking
+                runOnUiThread {
+                    refreshing = false
+                    if (!isFinishing && !isDestroyed) applyRefresh(states, busy, title, error, last, checking)
+                }
+            }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            refreshing = false
+        }
+    }
+
+    private fun applyRefresh(
+        states: List<CardState>,
+        busy: Boolean,
+        title: String?,
+        error: String?,
+        last: String?,
+        checking: Boolean,
+    ) {
         var installedCount = 0
         val eligible = mutableListOf<AppDef>()
-        for (c in cards) {
+        for (st in states) {
+            val c = st.card
             val app = c.app
-            val installed = apps.isInstalled(app)
+            val installed = st.installed
             if (installed) installedCount++
-            val off = cfg.isDisabled(app.id)
-            // A multi-service app is as healthy as its least healthy process.
-            val d = app.serviceNames.mapNotNull { running[it] }.maxByOrNull { it.state.severity() }
-                ?.takeIf { app.serviceNames.all { n -> running.containsKey(n) } }
-            val mine = busy && Jobs.title?.endsWith(app.name) == true
-            val upd = if (installed) AppUpdates.statusFor(this, apps, alpine, app) else null
+            val off = st.off
+            val d = st.daemon
+            val mine = st.mine
+            val upd = st.upd
             if (installed && upd?.eligible == true) eligible += app
             when {
-                mine -> c.pill.set(Jobs.title.orEmpty().substringBefore(' '), Tone.Primary)
+                mine -> c.pill.set(title.orEmpty().substringBefore(' '), Tone.Primary)
                 !installed -> c.pill.set("Available", Tone.Neutral)
                 off -> c.pill.set("Off", Tone.Neutral)
                 d == null -> c.pill.set("Installed", Tone.Neutral)
@@ -284,21 +354,13 @@ class AppsActivity : MobileActivity() {
                 else -> c.pill.set("Needs attention", Tone.Error)
             }
             c.progress.setVisibleIfChanged(mine)
-            // A crash loop is useless without its reason; some apps print something worth showing (a first password).
-            val storageDir = cfg.storageDir(app)
-            val suppressEulaNotice = app.id == "minecraft" && installed && MinecraftCore.isEulaAccepted(alpine.root, storageDir)
-            val problem = if (installed && !off && d?.state == Supervisor.State.BACKOFF) lastError(d) else ""
-            val updateWarn = if (installed && upd?.status == AppUpdatesCore.STATUS_ERROR) {
-                "Couldn't check for updates: ${upd.error ?: "check failed"}"
-            } else ""
-            val note = if (installed && d != null && !suppressEulaNotice) notice(app, d) else ""
-            val message = listOf(problem, updateWarn, note).filter { it.isNotEmpty() }.joinToString("\n")
+            val message = listOf(st.problem, st.updateWarn, st.note).filter { it.isNotEmpty() }.joinToString("\n")
             c.notice.setVisibleIfChanged(message.isNotEmpty())
             if (message.isNotEmpty()) {
                 c.notice.setTextIfChanged(message)
                 val tone = when {
-                    problem.isNotEmpty() -> Tone.Error
-                    updateWarn.isNotEmpty() -> Tone.Warning
+                    st.problem.isNotEmpty() -> Tone.Error
+                    st.updateWarn.isNotEmpty() -> Tone.Warning
                     else -> Tone.Primary
                 }
                 if (c.notice.tag != tone) {
@@ -307,12 +369,11 @@ class AppsActivity : MobileActivity() {
                     c.notice.setTextColor(design.onContainerOf(tone))
                 }
             }
-            c.setupRow.setVisibleIfChanged(SetupNoticeCore.visible(app.setupNotice, installed, apps.dataDir(app)))
+            c.setupRow.setVisibleIfChanged(st.setupVisible)
             c.storageRow?.setVisibleIfChanged(installed)
-            c.storage?.setTextIfChanged("${storageLabel(app)}: " + (cfg.storageDir(app) ?: "inside the app"))
+            c.storage?.setTextIfChanged("${storageLabel(app)}: " + (st.storageDir ?: "inside the app"))
 
-            val loginPending = installed && !off && d?.state == Supervisor.State.RUNNING &&
-                AppAuth.statusFor(apps, app)?.pending == true
+            val loginPending = st.loginPending
             c.install.setVisibleIfChanged(!installed)
             c.open.setVisibleIfChanged(installed && !off && d?.state == Supervisor.State.RUNNING && app.openable && !loginPending)
             c.setupLogin.setVisibleIfChanged(loginPending)
@@ -324,7 +385,7 @@ class AppsActivity : MobileActivity() {
             c.installed = installed
         }
         applyFilter()
-        val checkingSuffix = if (AppUpdates.checking) " · Checking for updates…" else ""
+        val checkingSuffix = if (checking) " · Checking for updates…" else ""
         subtitle?.setTextIfChanged("$installedCount installed · ${cards.size} in the library$checkingSuffix")
 
         if (!busy && eligible.isNotEmpty()) {
@@ -340,9 +401,6 @@ class AppsActivity : MobileActivity() {
         }
 
         // The current (or last failed) job.
-        val title = Jobs.title
-        val error = Jobs.error
-        val last = Jobs.log.tail(1).firstOrNull()?.takeUnless { it.startsWith("──") }
         when {
             busy && title != null -> {
                 job.set(Tone.Primary, Icon.Download, "$title…", last ?: "Starting…")

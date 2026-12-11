@@ -25,15 +25,15 @@ class AiConfig(ctx: Context) {
 
     /** The key other apps use for the API on port 8090, made on first use. */
     var key: String
-        get() = prefs.getString("key", null) ?: newKey().also { key = it }
-        set(v) { prefs.edit().putString("key", v).commit() }
+        get() = synchronized(KEY_LOCK) { prefs.getString("key", null) ?: newKey().also { prefs.edit().putString("key", it).commit() } }
+        set(v) = synchronized(KEY_LOCK) { prefs.edit().putString("key", v).commit(); Unit }
 
     /**
      * The key llama-server's loopback port requires (LLAMA_API_KEY) and our own proxy sends, so a
      * program on the phone or a tailnet peer can't use the model by connecting to 127.0.0.1:8091.
      */
     val localKey: String
-        get() = prefs.getString("local_key", null) ?: newKey().also { prefs.edit().putString("local_key", it).commit() }
+        get() = synchronized(KEY_LOCK) { prefs.getString("local_key", null) ?: newKey().also { prefs.edit().putString("local_key", it).commit() } }
 
     var providers: List<Provider>
         get() = try {
@@ -68,6 +68,7 @@ class AiConfig(ctx: Context) {
     val effectiveThreads get() = threads.takeIf { it > 0 } ?: (Runtime.getRuntime().availableProcessors() / 2).coerceIn(1, 4)
 
     companion object {
+        private val KEY_LOCK = Any()
         fun newKey() = "hd-" + ByteArray(20).also(SecureRandom()::nextBytes).joinToString("") { "%02x".format(it) }
     }
 }
@@ -171,7 +172,12 @@ class Ai(context: Context) {
             return Response.error(502, "${t.label} isn't reachable: ${e.message ?: e.javaClass.simpleName}")
         }
         val status = try { conn.responseCode } catch (e: IOException) { conn.disconnect(); return Response.error(502, "${t.label}: ${e.message}") }
-        val input: InputStream? = if (status >= 400) conn.errorStream else conn.inputStream
+        val input: InputStream? = try {
+            if (status >= 400) conn.errorStream else conn.inputStream
+        } catch (e: IOException) {
+            conn.disconnect()
+            return Response.error(502, "${t.label}: ${e.message}")
+        }
         if (status >= 400) {
             val text = input?.use { it.readBytes().toString(Charsets.UTF_8) }.orEmpty()
             conn.disconnect()
@@ -362,9 +368,11 @@ class Ai(context: Context) {
             val allowed = listOf<String?>(null) + Storage.volumes(ctx).filter { it.removable }.mapNotNull { v -> v.appDir?.let { File(it, "models").path } }
             if (d !in allowed) return Response.error(400, "Pick one of the offered locations")
             if (d != cfg.modelsDir) {
-                if (download?.state == "running") return Response.error(409, "Wait for the download to finish")
-                cfg.modelsDir = d
-                cfg.localModel = cfg.localModel?.takeIf { File(dir(ctx), it).isFile }
+                synchronized(downloadLock) {
+                    if (download?.state in setOf("running", "checking")) return Response.error(409, "Wait for the download to finish")
+                    cfg.modelsDir = d
+                    cfg.localModel = cfg.localModel?.takeIf { File(dir(ctx), it).isFile }
+                }
                 restart = true
             }
         }
@@ -408,16 +416,19 @@ class Ai(context: Context) {
         } finally { conn.disconnect() }
     }
 
+    private val downloadLock = Any()
+
     private fun startDownload(body: JSONObject): Response {
         if (!localSupported) return Response.error(409, unsupportedMessage())
-        if (download?.state == "running") return Response.error(409, "Another model is downloading")
         val entry = AiCore.CATALOG.firstOrNull { it.id == body.optString("id") }
         val url = entry?.url ?: body.optString("url").trim()
         val name = Regex("[A-Za-z0-9._-]+\\.gguf").matchEntire(url.substringBefore('?').substringAfterLast('/'))?.value
         if (!url.startsWith("https://") || name == null) return Response.error(400, "Paste an https:// link to a .gguf file, like a Hugging Face \"resolve\" link")
-        if (File(modelsDir, name).isFile) return Response.error(409, "$name is already downloaded")
-        val d = Download(entry?.name ?: name, name)
-        download = d
+        val d = synchronized(downloadLock) {
+            if (download?.state in setOf("running", "checking")) return Response.error(409, "Another model is downloading")
+            if (File(modelsDir, name).isFile) return Response.error(409, "$name is already downloaded")
+            Download(entry?.name ?: name, name).also { download = it }
+        }
         Thread({ fetch(d, url, entry?.sha256) }, "ai-download").apply { isDaemon = true; start() }
         return Response.json(d.json())
     }
@@ -428,12 +439,21 @@ class Ai(context: Context) {
         val part = File(dir, d.file + ".part")
         try {
             var have = part.length()
-            val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+            var conn = (URL(url).openConnection() as HttpURLConnection).apply {
                 connectTimeout = 15_000; readTimeout = 60_000; instanceFollowRedirects = true
                 if (have > 0) setRequestProperty("Range", "bytes=$have-")
             }
             try {
-                val status = conn.responseCode
+                var status = conn.responseCode
+                if (status == 416 && have > 0) {
+                    conn.disconnect()
+                    part.delete()
+                    have = 0
+                    conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                        connectTimeout = 15_000; readTimeout = 60_000; instanceFollowRedirects = true
+                    }
+                    status = conn.responseCode
+                }
                 if (status !in setOf(200, 206)) throw IOException("the server answered HTTP $status")
                 if (status == 200) have = 0
                 d.total = have + conn.contentLengthLong.coerceAtLeast(0)
@@ -482,16 +502,16 @@ class Ai(context: Context) {
         return Response.ok()
     }
 
-    /** Runs [work] as the dashboard's job (one at a time with installs), then restarts the model. */
+    /** Runs [work] on the serialized job queue (one at a time with installs), then restarts the model. */
     private fun job(title: String, work: () -> String?): Response {
         if (Jobs.running) return Response.error(409, "Another job is running; wait for it to finish")
-        Jobs.begin(title)
-        Thread({
+        val queued = ServerService.submitJob {
+            Jobs.begin(title)
             val error = try { work() } catch (e: Exception) { e.message ?: e.toString() }
             Jobs.finish(error)
             if (cfg.enabled) ServerService.reconcile(ctx, forceRestart = setOf(SERVICE))
-        }, "ai-runtime").apply { isDaemon = true; start() }
-        return Response.ok()
+        }
+        return if (queued != null) Response.ok() else Response.error(503, "Start the server first")
     }
 
     /** Downloads llama.cpp for this phone from this version's release. */

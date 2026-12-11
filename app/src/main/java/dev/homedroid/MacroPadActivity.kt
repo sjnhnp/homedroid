@@ -318,12 +318,13 @@ class MacroPadActivity : MobileActivity() {
         super.onActivityResult(requestCode, resultCode, data)
         val pick = pendingPick; pendingPick = null; val uri = data?.data
         if (requestCode != 71 || pick == null || resultCode != RESULT_OK || uri == null) return
+        val appCtx = applicationContext
         Thread {
             try {
-                val bytes = if (pick.kind == "font") MacroLook.readFont(this, uri) else MacroLook.readImage(this, uri, pick.square)
+                val bytes = if (pick.kind == "font") MacroLook.readFont(appCtx, uri) else MacroLook.readImage(appCtx, uri, pick.square)
                 val id = pads.assets.put(pick.kind, bytes, uri.lastPathSegment.orEmpty().substringAfterLast('/'))
-                runOnUiThread { if (!isDestroyed) pick.then(id) }
-            } catch (e: Exception) { runOnUiThread { toast(e.message ?: "Could not import that file") } }
+                runOnUiThread { if (!isDestroyed && !isFinishing) pick.then(id) }
+            } catch (e: Exception) { runOnUiThread { if (!isDestroyed && !isFinishing) toast(e.message ?: "Could not import that file") } }
         }.start()
     }
     private fun appearance() {

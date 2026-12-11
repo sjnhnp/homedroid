@@ -11,6 +11,8 @@ class BootReceiver : BroadcastReceiver() {
         val cfg = Config(ctx)
         val updated = intent.action == Intent.ACTION_MY_PACKAGE_REPLACED && cfg.resumeAfterUpdate
         if (updated) cfg.resumeAfterUpdate = false
-        if (cfg.autostart || updated) ServerService.start(ctx)
+        if (cfg.autostart || updated) {
+            runCatching { ServerService.start(ctx) }
+        }
     }
 }

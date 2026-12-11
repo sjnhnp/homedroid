@@ -2415,6 +2415,18 @@ document.addEventListener('visibilitychange', () => { if (document.hidden) clear
 function showLogin() {
   setSidebar(false, false);
   stopListening(); settingsLoaded = false; modCheckedNode = Symbol();
+  if (typeof termStop === 'function') termStop();
+  if (typeof closeLive === 'function') closeLive(false);
+  if (typeof stopWall === 'function') stopWall(false);
+  if (typeof aiState !== 'undefined') { aiState.ctrl?.abort(); aiState.s = null; }
+  if (typeof logTimer !== 'undefined') { clearInterval(logTimer); logTimer = null; }
+  if (typeof updateTimer !== 'undefined') { clearTimeout(updateTimer); updateTimer = null; }
+  if (typeof xfer !== 'undefined' && xfer.timer) { clearTimeout(xfer.timer); xfer.timer = null; }
+  if (typeof mp !== 'undefined' && mp.timer) { clearTimeout(mp.timer); mp.timer = null; }
+  if (typeof mcpx !== 'undefined') mcpx.token = '';
+  if (typeof mail !== 'undefined') { mail.s = null; mail.reveal = false; }
+  if (typeof rp !== 'undefined') rp.s = null;
+  $$('dialog[open]').forEach(d => { try { d.close(); } catch (e) {} });
   ['#currentPassword', '#newPassword', '#confirmPassword'].forEach(id => $(id).value = '');
   authed = false; clearTimeout(pollTimer);
   $('#appView').classList.add('hidden'); $('#loginView').classList.remove('hidden');
@@ -3667,10 +3679,12 @@ async function confirmPublicRoutes(body) {
 }
 function tailscaleInfo(t) {
   const st = t?.status || {}, parts = [];
+  const okUrl = u => (typeof safeUrl === 'function' ? safeUrl(u) : (typeof u === 'string' && /^https?:\/\//i.test(u.trim()) ? u.trim() : ''));
   const locale = moduleConnectionLocale(), copy = tailscaleServeCopy[locale] || tailscaleServeCopy.en;
   if (st.state === 'NeedsLogin') {
-    parts.push(st.authUrl
-      ? `<div class="notice info">${icon('key')}<span>Log in to add this phone to your tailnet.</span><a class="btn primary sm" href="${esc(st.authUrl)}" target="_blank" rel="noopener">Log in to Tailscale</a></div>`
+    const authHref = okUrl(st.authUrl);
+    parts.push(authHref
+      ? `<div class="notice info">${icon('key')}<span>Log in to add this phone to your tailnet.</span><a class="btn primary sm" href="${esc(authHref)}" target="_blank" rel="noopener">Log in to Tailscale</a></div>`
       : `<div class="notice info">${icon('key')}<span>${t.hasAuthKey ? 'Logging in with the saved auth key…' : 'Getting a login link…'}</span><button class="btn sm" data-act="tsLogin">Retry</button></div>`);
   } else if (st.state === 'NeedsMachineAuth') {
     parts.push(`<div class="notice">${icon('alert')}<span>Approve this phone in the Tailscale admin console.</span><a class="btn sm" href="https://login.tailscale.com/admin/machines" target="_blank" rel="noopener">Machines</a></div>`);
@@ -3680,7 +3694,8 @@ function tailscaleInfo(t) {
     (st.ips || []).filter(ip => !ip.includes(':')).forEach(ip => chips.push(`<span class="chip mono">${esc(ip)}</span>`));
     if (st.dnsName) chips.push(`<span class="chip mono" title="MagicDNS name">${esc(st.dnsName)}</span>`);
     chips.push(`<span class="chip">${st.peersOnline} of ${st.peers} device${st.peers === 1 ? '' : 's'} online</span>`);
-    if (st.serveUrl) chips.push(`<a class="chip" href="${esc(st.serveUrl)}" target="_blank" rel="noopener">${icon('external')}${t.serve === 'funnel' ? 'Public' : 'Tailnet'} HTTPS</a>`);
+    const serveHref = okUrl(st.serveUrl);
+    if (serveHref) chips.push(`<a class="chip" href="${esc(serveHref)}" target="_blank" rel="noopener">${icon('external')}${t.serve === 'funnel' ? 'Public' : 'Tailnet'} HTTPS</a>`);
     // One chip per saved app route, linking straight at the app's own https address.
     if (st.dnsName) (st.routes || []).forEach(r => chips.push(`<a class="chip" href="https://${esc(st.dnsName)}:${r.listen}" target="_blank" rel="noopener" title="https://${esc(st.dnsName)}:${r.listen}">${icon('external')}${esc((findMod(r.app) || {}).name || r.app)} ${esc(r.mode === 'funnel' ? copy.publicChip : copy.tailnetChip)}</a>`));
     if (t.exitNode) chips.push(`<span class="chip">Exit node</span>`);
@@ -4772,8 +4787,9 @@ function md(s) {
     : esc(p).replace(/`([^`\n]+)`/g, '<code>$1</code>').replace(/\*\*([^*\n]+)\*\*/g, '<b>$1</b>').replace(/\n/g, '<br>')).join('');
 }
 function msgHtml(m) {
-  const meta = m.role === 'assistant' && (m.where || m.note) ? `<div class="meta">${m.where === 'local' ? 'On this phone' : m.where === 'cloud' ? 'Cloud' : ''}${m.model ? ' · ' + esc(m.model) : ''}${m.note ? ' · ' + esc(m.note) : ''}</div>` : '';
-  return `<div class="ai-msg ${m.role}${m.error ? ' error' : ''}">${m.error ? esc(m.error) : m.content ? md(m.content) : '<span class="spinner"></span>'}${meta}</div>`;
+  const role = m.role === 'user' ? 'user' : 'assistant';
+  const meta = role === 'assistant' && (m.where || m.note) ? `<div class="meta">${m.where === 'local' ? 'On this phone' : m.where === 'cloud' ? 'Cloud' : ''}${m.model ? ' · ' + esc(m.model) : ''}${m.note ? ' · ' + esc(m.note) : ''}</div>` : '';
+  return `<div class="ai-msg ${role}${m.error ? ' error' : ''}">${m.error ? esc(m.error) : m.content ? md(m.content) : '<span class="spinner"></span>'}${meta}</div>`;
 }
 function drawChat() {
   const log = $('#aiLog'), atEnd = log.scrollTop + log.clientHeight >= log.scrollHeight - 30;
@@ -5044,7 +5060,7 @@ function sourceRow(x) {
   const field = x.type === 'rss' || x.type === 'web' ? `<input data-k="url" aria-label="Source URL" value="${esc(x.url || '')}" placeholder="https://…" spellcheck="false" style="flex:1">`
     : x.type === 'weather' ? `<input data-k="place" aria-label="Town or city" value="${esc(x.place || '')}" placeholder="Town or city" style="flex:1"><button type="button" class="btn sm" data-act="rtPlace">Look up</button>`
     : `<span class="hint" style="flex:1">${x.type === 'email' ? 'Unread mail from the account in the settings below' : "Battery, storage and services of the phone running the routine"}</span>`;
-  return `<div class="row" data-src="${x.type}" data-lat="${x.lat ?? ''}" data-lon="${x.lon ?? ''}"><span class="chip" style="width:96px;justify-content:center">${SOURCE[x.type]}</span>${field}
+  return `<div class="row" data-src="${esc(x.type)}" data-lat="${esc(x.lat ?? '')}" data-lon="${esc(x.lon ?? '')}"><span class="chip" style="width:96px;justify-content:center">${esc(SOURCE[x.type] || x.type)}</span>${field}
     <button type="button" class="btn ghost sm icon" data-act="rtDropSource" aria-label="Remove">${icon('x')}</button></div>`;
 }
 function editRoutine(r) {
@@ -5814,16 +5830,22 @@ const PAINT = {
     settings: w => `<label class="check"><input type="checkbox" name="seconds" style="width:auto"${w.cfg.seconds ? ' checked' : ''}> Show seconds</label>`, read: f => ({seconds: f.seconds.checked})},
   notes: {shell: w => w.cfg.text ? `<div class="wnotes">${miniMd(w.cfg.text)}</div>` : '<div class="hint">Empty note. Use the settings button in edit mode to write one. Markdown-lite: **bold**, *italic*, `code`, - lists, # headings.</div>', paint() {},
     settings: w => `<label class="field">Note<textarea name="text" rows="8" maxlength="8000" spellcheck="true">${esc(w.cfg.text)}</textarea><span class="hint">Supports **bold**, *italic*, \`code\`, - lists, # headings and [links](https://…).</span></label>`, read: f => ({text: f.text.value})},
-  links: {shell: w => w.cfg.links.length ? `<div class="wlinks">${w.cfg.links.map(l => { let same = false; try { same = new URL(l.url).origin === location.origin; } catch (e) {} const label = l.label || new URL(l.url).hostname; return `<a href="${esc(l.url)}" target="_blank" rel="noopener noreferrer">${same ? `<img src="${esc(new URL('/favicon.ico', l.url).href)}" alt="" width="24" height="24" onerror="this.replaceWith(Object.assign(document.createElement('span'),{className:'av',textContent:${JSON.stringify(label[0].toUpperCase()).replace(/</g, '\\u003c')}}))">` : `<span class="av">${esc(label[0].toUpperCase())}</span>`}<span class="ellipsis">${esc(label)}</span></a>`; }).join('')}</div>` : '<div class="hint">No links yet. Add some from the settings button in edit mode.</div>', paint() {},
+  links: {shell: w => w.cfg.links.length ? `<div class="wlinks">${w.cfg.links.map(l => { const href = safeUrl(l.url); if (!href) return ''; let same = false; try { same = new URL(href).origin === location.origin; } catch (e) {} const label = l.label || new URL(href).hostname; const initial = (label[0] || '?').toUpperCase(); return `<a href="${esc(href)}" target="_blank" rel="noopener noreferrer">${same ? `<img src="${esc(new URL('/favicon.svg', href).href)}" alt="" width="24" height="24" data-fallback="${esc(initial)}">` : `<span class="av">${esc(initial)}</span>`}<span class="ellipsis">${esc(label)}</span></a>`; }).join('')}</div>` : '<div class="hint">No links yet. Add some from the settings button in edit mode.</div>', paint() {},
     settings: w => `<label class="field">Links, one per line: Name | https://address<textarea name="links" rows="7" spellcheck="false" placeholder="Router | http://192.168.1.1">${esc(w.cfg.links.map(l => `${l.label} | ${l.url}`).join('\n'))}</textarea></label>`,
     read: f => ({links: f.links.value.split('\n').map(l => { const i = l.indexOf('|'); return i < 0 ? {label: '', url: l.trim()} : {label: l.slice(0, i).trim(), url: l.slice(i + 1).trim()}; }).filter(l => l.url)})},
-  embed: {shell: w => w.cfg.url ? `<iframe class="wembed" data-wembed src="${esc(w.cfg.url)}" title="${esc(wTitle(w))}" style="height:${w.cfg.height}px" sandbox="allow-scripts allow-same-origin allow-forms allow-popups" referrerpolicy="no-referrer" loading="lazy"></iframe><div class="wnote" data-embednote><a href="${esc(w.cfg.url)}" target="_blank" rel="noopener noreferrer">Open in a new tab ${icon('external')}</a></div>` : '<div class="hint">Enter the address of a local web app (for example a Home Assistant or AdGuard page) in the settings.</div>', paint() {},
+  embed: {shell: w => { const href = safeUrl(w.cfg.url); if (!href) return '<div class="hint">Enter the address of a local web app (for example a Home Assistant or AdGuard page) in the settings.</div>'; let same = false; try { same = new URL(href).origin === location.origin; } catch (e) {} const sb = same ? 'allow-scripts allow-forms allow-popups' : 'allow-scripts allow-same-origin allow-forms allow-popups'; return `<iframe class="wembed" data-wembed src="${esc(href)}" title="${esc(wTitle(w))}" style="height:${w.cfg.height}px" sandbox="${sb}" referrerpolicy="no-referrer" loading="lazy"></iframe><div class="wnote" data-embednote><a href="${esc(href)}" target="_blank" rel="noopener noreferrer">Open in a new tab ${icon('external')}</a></div>`; }, paint() {},
     settings: w => `<label class="field">Address (http or https)<input name="url" value="${esc(w.cfg.url)}" placeholder="http://192.168.1.5:8123" inputmode="url" spellcheck="false"></label><label class="field">Height in pixels<input name="height" type="number" min="160" max="900" value="${w.cfg.height}"></label><div class="hint">The phone's security policy may block frames from other ports. If the frame stays empty, use the link under it.</div>`,
     read: f => ({url: f.url.value.trim(), height: +f.height.value})},
   actions: {shell: w => w.cfg.items.length ? `<div class="wactions">${w.cfg.items.map(i => `<button class="btn sm" data-act="wAct" data-kind="${i.kind}" data-id="${esc(i.id)}" data-name="${esc(i.label || i.id)}" data-node="${esc(w.node ?? '')}">${icon(i.kind === 'wake' ? 'power' : i.kind === 'redeploy' ? 'sync' : 'restart')}${esc(i.label || i.id)}</button>`).join('')}</div>` : '<div class="hint">No actions yet. Choose some in the settings.</div>', paint() {},
     settings: w => { const list = [...actionsAvail(ovData), ...(wolDevices || []).map(x => ({kind: 'wake', id: x.id, label: 'Wake ' + x.name}))]; return `<fieldset style="border:0;padding:0;margin:0;display:flex;flex-direction:column;gap:6px"><legend class="hint">Buttons to show</legend>${list.map(i => `<label class="check"><input type="checkbox" name="act" value="${i.kind}:${esc(i.id)}" data-label="${esc(i.label)}" style="width:auto"${w.cfg.items.some(x => x.kind === i.kind && x.id === i.id) ? ' checked' : ''}>${esc(i.label)}</label>`).join('') || '<div class="hint">Open Overview and Wake on LAN once so the lists can load.</div>'}</fieldset>`; },
     read: (f, form) => ({items: [...form.querySelectorAll('input[name=act]:checked')].map(x => ({kind: x.value.split(':')[0], id: x.value.slice(x.value.indexOf(':') + 1), label: x.dataset.label}))})},
 };
+document.addEventListener('error', e => {
+  const img = e.target;
+  if (img && img.tagName === 'IMG' && img.dataset && img.dataset.fallback) {
+    const sp = document.createElement('span'); sp.className = 'av'; sp.textContent = img.dataset.fallback; img.replaceWith(sp);
+  }
+}, true);
 document.addEventListener('securitypolicyviolation', e => { if (/frame/.test(e.effectiveDirective)) $$('[data-embednote]').forEach(n => { if (!n.dataset.blocked) { n.dataset.blocked = '1'; n.prepend('The phone blocked this frame (security policy). '); } }); });
 
 // ---- Drawing the grid ----
@@ -7547,7 +7569,7 @@ function drawMpGrid() {
     const b = pg.buttons.find(x => x.row === r && x.col === c);
     cells.push(b ? `<button type="button" class="mpkey ${b.id === mp.sel ? 'sel' : ''} ${b.disabled ? 'off' : ''}" draggable="true" data-act="mpSelect" data-id="${esc(b.id)}" data-r="${r}" data-c="${c}"
       style="${esc(mpKeyStyle(b, css))}" aria-label="${esc(b.label)}, ${esc(mpSummary(b.action, mp.model, p))}${b.disabled ? ', disabled' : ''}">${mpFace(b, css.glyph)}<span class="mplabel" style="${esc(css.label)}">${esc(b.label)}</span></button>`
-      : `<button type="button" class="mpempty" data-act="mpAddKey" data-r="${r}" data-c="${c}" data-r="${r}" aria-label="Add a key at row ${r + 1}, column ${c + 1}">${icon('plus')}</button>`);
+      : `<button type="button" class="mpempty" data-act="mpAddKey" data-r="${r}" data-c="${c}" aria-label="Add a key at row ${r + 1}, column ${c + 1}">${icon('plus')}</button>`);
   }
   const g = $('#mpGrid'); g._html = null;
   g.innerHTML = `<div class="mpgrid" style="--cols:${p.cols};--rows:${p.rows};${esc(css.board)}">${css.image ? `<div class="mpbg" style="${esc(css.image)}"></div>` : ''}${cells.join('')}</div>`;
@@ -7706,14 +7728,19 @@ async function mpUpload(kind, blob, name) {
 }
 /** Scales a picked picture down (long side 1600 px) and re-encodes it as JPEG under 900 KB, so the phone accepts it. */
 async function mpShrink(file) {
-  const bmp = await createImageBitmap(file); let scale = Math.min(1, 1600 / Math.max(bmp.width, bmp.height)), q = .88;
-  for (;;) {
-    const c = document.createElement('canvas'); c.width = Math.max(1, Math.round(bmp.width * scale)); c.height = Math.max(1, Math.round(bmp.height * scale));
-    c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height);
-    const blob = await new Promise(res => c.toBlob(res, 'image/jpeg', q));
-    if (blob.size <= 900000) return blob;
-    if (q > .5) q -= .12; else scale *= .75;
-  }
+  const bmp = await createImageBitmap(file);
+  try {
+    let scale = Math.min(1, 1600 / Math.max(bmp.width, bmp.height)), q = .88;
+    for (let i = 0; i < 24; i++) {
+      const c = document.createElement('canvas'); c.width = Math.max(1, Math.round(bmp.width * scale)); c.height = Math.max(1, Math.round(bmp.height * scale));
+      c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height);
+      const blob = await new Promise(res => c.toBlob(res, 'image/jpeg', q));
+      if (!blob) throw new Error('Could not encode image');
+      if (blob.size <= 900000) return blob;
+      if (q > .5) q -= .12; else scale *= .75;
+    }
+    throw new Error('Could not shrink image under 900 KB');
+  } finally { bmp.close(); }
 }
 async function mpLookUpload(kind, file) {
   try {
@@ -8303,11 +8330,12 @@ const MAIL_STEPS_TODO = s => {
     m === 'receive_only' ? ['', 'Pass mail on from the VPS', `Make the VPS forward its port 25 to the phone’s port ${(s.ports || [])[0]?.local || 2525}, over Tailscale or an SSH tunnel.`, '']
       : ['', 'Forward the ports on your router', `Public port → phone port: ${esc(ports)}. Only needed for mail from outside your home. Skip it to use the phone on your home Wi-Fi only.`, ''],
     ['health', 'Run the health check', 'It looks at the server, the certificate, your connection and your DNS records, and says how to fix what is wrong.', 'Run it'],
-    ['accounts', 'Create an account', 'One for each person, like alice@' + (s.setup?.domain || 'example.com') + '.', 'Add an account'],
+    ['accounts', 'Create an account', 'One for each person, like alice@' + esc(s.setup?.domain || 'example.com') + '.', 'Add an account'],
     ['apps', 'Set up your mail app', 'The exact server names, ports and settings to type in, for at home and away.', 'Show the settings']];
 };
 function mailPaneOverview() {
-  const s = mail.s, a = s.admin, adminUrl = a?.url || (s.lan?.[0] ? `http://${s.lan[0]}:${(s.ports || []).find(p => p.protocol === 'http')?.local || 8825}/admin` : '');
+  const s = mail.s, a = s.admin, rawAdminUrl = a?.url || (s.lan?.[0] ? `http://${s.lan[0]}:${(s.ports || []).find(p => p.protocol === 'http')?.local || 8825}/admin` : '');
+  const adminUrl = typeof safeUrl === 'function' ? safeUrl(rawAdminUrl) : (typeof rawAdminUrl === 'string' && /^https?:\/\//i.test(rawAdminUrl.trim()) ? rawAdminUrl.trim() : '');
   return `<div class="stack">
     <div class="card pad"><h3 style="margin:0 0 8px">What to do now</h3><ol class="todo">${MAIL_STEPS_TODO(s).map(([t, h, d, b]) => `<li><div><b>${esc(h)}</b><div class="hint">${d}</div></div>${t ? `<button class="btn sm" data-act="mailTab" data-t="${t}">${esc(b)}</button>` : ''}</li>`).join('')}</ol></div>
     <div class="card pad stack"><div><h3 style="margin:0 0 2px">Admin login</h3><div class="hint">For the web admin page only. Make mailboxes for people in the Accounts tab, and don’t use this login in a mail app.</div></div>
@@ -9015,23 +9043,28 @@ async function renderUpdate(refresh = false) {
     The server restarts on the new version by itself; settings, apps and data are kept.</div>`);
   setHTML(box, lines.join(''));
   if (busy) updateTimer = setTimeout(() => tab === 'settings' && renderUpdate(), 1500);
-  if (u.state === 'installing' || u.state === 'confirm') waitForNewVersion();
+  if (u.state === 'installing' || u.state === 'confirm') waitForNewVersion(u.version, node);
 }
 /** While Android installs, the server goes away; reload once it's back on a new version. */
-async function waitForNewVersion() {
+async function waitForNewVersion(expectedOld = updateVersion, targetNode = node) {
   if (waitingForUpdate) return;
   waitingForUpdate = true;
-  while (true) {
-    await new Promise(r => setTimeout(r, 2000));
-    try {
-      // Not api(): a 401 there would switch to the login screen mid-update.
-      const res = await fetch(apiBase() + 'status');
-      if (res.status === 401) { location.reload(); return; }
-      const s = await res.json();
-      if (s.version && updateVersion && s.version !== updateVersion) { toast(`Updated to ${s.version}`); setTimeout(() => location.reload(), 800); return; }
-      if (update && !['installing', 'confirm'].includes((await api('update')).state)) { waitingForUpdate = false; if (tab === 'settings') renderUpdate(); return; }
-    } catch (e) { /* the server is restarting */ }
-  }
+  const deadline = Date.now() + 5 * 60_000;
+  try {
+    while (Date.now() < deadline && authed && node === targetNode) {
+      await new Promise(r => setTimeout(r, 2000));
+      if (!authed || node !== targetNode) return;
+      if (document.hidden) continue;
+      try {
+        // Not api(): a 401 there would switch to the login screen mid-update.
+        const res = await fetch(apiBase() + 'status');
+        if (res.status === 401) { location.reload(); return; }
+        const s = await res.json();
+        if (s.version && expectedOld && s.version !== expectedOld) { toast(`Updated to ${s.version}`); setTimeout(() => location.reload(), 800); return; }
+        if (update && !['installing', 'confirm'].includes((await api('update')).state)) { waitingForUpdate = false; if (tab === 'settings') renderUpdate(); return; }
+      } catch (e) { /* the server is restarting */ }
+    }
+  } finally { waitingForUpdate = false; }
 }
 $('#apkPick').onchange = e => {
   const file = e.target.files[0]; e.target.value = '';
@@ -9198,7 +9231,7 @@ function closeLive(tell = true) {
   if (tell && was) api('camera/live/stop', {method: 'POST'}).then(() => tab === 'camera' && renderCamera()).catch(() => {});
 }
 /** Frames pause while the page is hidden, and the phone turns the camera off; ask again on return. */
-document.addEventListener('visibilitychange', () => { if (live.id && !document.hidden && tab === 'camera') openLive(live.id); });
+document.addEventListener('visibilitychange', () => { if (authed && live.id && !document.hidden && tab === 'camera') openLive(live.id); });
 function fitLive() {
   const img = $('#liveImg'), w = img.width, h = img.height;
   if (!w || !h) return;
@@ -9337,7 +9370,7 @@ function stopWall(tell = true) {
 }
 document.addEventListener('visibilitychange', () => {
   // The phones stop a camera nobody watches; start them again on return.
-  if (!document.hidden && tab === 'cameras') for (const t of [...wall.tiles.values()]) startTile(t.id, t.cam);
+  if (authed && !document.hidden && tab === 'cameras') for (const t of [...wall.tiles.values()]) startTile(t.id, t.cam);
 });
 
 // Captures: preview in the page, or download.

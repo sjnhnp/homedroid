@@ -67,18 +67,21 @@ class ServerService : Service() {
             private set
 
         fun start(ctx: Context) {
-            ctx.startForegroundService(Intent(ctx, ServerService::class.java))
+            runCatching { ctx.startForegroundService(Intent(ctx, ServerService::class.java)) }
+                .onFailure { Jobs.line("Server could not start in background: ${it.message}") }
         }
 
         fun restart(ctx: Context) {
-            ctx.startForegroundService(Intent(ctx, ServerService::class.java).setAction(ACTION_RESTART))
+            runCatching { ctx.startForegroundService(Intent(ctx, ServerService::class.java).setAction(ACTION_RESTART)) }
+                .onFailure { Jobs.line("Server restart blocked: ${it.message}") }
         }
 
         /** Reconciles running daemons with current config; only added, removed, changed, or [forceRestart] daemons cycle. */
         fun reconcile(ctx: Context, forceRestart: Collection<String> = emptyList()) {
             val intent = Intent(ctx, ServerService::class.java).setAction(ACTION_RECONCILE)
             if (forceRestart.isNotEmpty()) intent.putStringArrayListExtra(EXTRA_SERVICES, ArrayList(forceRestart))
-            ctx.startForegroundService(intent)
+            runCatching { ctx.startForegroundService(intent) }
+                .onFailure { Jobs.line("Reconcile blocked: ${it.message}") }
         }
 
         /**
@@ -208,8 +211,9 @@ class ServerService : Service() {
             .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "homedroid:server")
             .apply { setReferenceCounted(false); acquire() }
         @Suppress("DEPRECATION")
+        val wifiMode = if (Build.VERSION.SDK_INT >= 29) WifiManager.WIFI_MODE_FULL_LOW_LATENCY else WifiManager.WIFI_MODE_FULL_HIGH_PERF
         wifiLock = getSystemService(WifiManager::class.java)
-            .createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "homedroid:server")
+            .createWifiLock(wifiMode, "homedroid:server")
             .apply { setReferenceCounted(false); acquire() }
         // Without this, Wi-Fi drivers drop multicast and broadcast frames, so SSDP and mDNS
         // clients only find Jellyfin and other services intermittently.
@@ -444,13 +448,13 @@ class ServerService : Service() {
         for (d in deploys.all().filter { it.autoDeploy }) {
             val head = StringBuilder()
             val rc = try {
-                alpine.run(deploys.remoteHeadScript(), { head.append(it.trim()) }, deploys.buildEnv(d))
+                alpine.run("timeout 30 sh -ec '" + deploys.remoteHeadScript().replace("'", "'\\''") + "'", { head.append(it.trim()) }, deploys.buildEnv(d))
             } catch (_: Exception) {
                 continue
             }
             val current = deploys.state(d, alpine).commit
             if (rc == 0 && head.length == 40 && head.toString() != current) {
-                installer.execute { runDeployJob(d.id, true) }
+                runCatching { installer.execute { runDeployJob(d.id, true) } }
             }
         }
     }
@@ -708,18 +712,40 @@ class ServerService : Service() {
             override fun close() {
                 if (closed) return
                 closed = true
-                // Drain trailing tar padding so zstd exits cleanly rather than hitting SIGPIPE.
+                // Drain small trailing tar padding so zstd exits cleanly, without draining multi-GB on error.
                 val discard = ByteArray(1 shl 14)
-                runCatching { while (`in`.read(discard) >= 0) Unit }
-                runCatching { super.close() }
-                pump.join()
-                errReader.join()
-                val rc = process.waitFor()
-                if (rc != 0) {
-                    val detail = stderr.toString().trim()
-                    throw IOException(if (detail.isEmpty()) "zstd exited with $rc" else "zstd exited with $rc: $detail")
+                var drained = 0L
+                runCatching {
+                    while (drained < 4L shl 20) {
+                        val n = `in`.read(discard)
+                        if (n < 0) break
+                        drained += n
+                    }
                 }
-                pumpError.get()?.let { throw it }
+                runCatching { super.close() }
+                try {
+                    pump.join(5_000)
+                    errReader.join(2_000)
+                    val finished = process.waitFor(5, TimeUnit.SECONDS)
+                    if (!finished) {
+                        process.destroyForcibly()
+                        throw IOException("zstd timed out while closing")
+                    }
+                    val rc = process.exitValue()
+                    if (rc != 0) {
+                        val detail = stderr.toString().trim()
+                        throw IOException(if (detail.isEmpty()) "zstd exited with $rc" else "zstd exited with $rc: $detail")
+                    }
+                    pumpError.get()?.let { throw it }
+                } catch (e: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    throw IOException("zstd interrupted", e)
+                } finally {
+                    if (process.isAlive) process.destroyForcibly()
+                    runCatching { process.errorStream.close() }
+                    runCatching { process.outputStream.close() }
+                    runCatching { process.inputStream.close() }
+                }
             }
         }
     }
@@ -794,12 +820,36 @@ class ServerService : Service() {
                         continue
                     }
                     if (res.status != 200) throw java.io.IOException(try { org.json.JSONObject(res.text()).optString("error") } catch (_: Exception) { "" }.ifEmpty { "${src.name} answered ${res.status}" })
-                    // Replace this phone's settings and database; a library is merged, never emptied.
-                    for (p in app.data) alpine.removeGuest(p)
-                    val lib = apps.libraryDir(app, cfg, alpine)?.canonicalFile
-                    apps.dataDir(app).listFiles().orEmpty().filter { lib == null || it.canonicalFile != lib }.forEach(alpine::removeGuestHost)
-                    AppArchive.read(roots, res.body) { done ->
-                        if (done - shown >= maxOf(total / 20, 32L shl 20)) { shown = done; Jobs.line("  ${mb(done)} of ${mb(total)}") }
+                    // Back up existing settings/data before reading so a dropped transfer doesn't lose local data.
+                    val backups = mutableListOf<Pair<File, File>>()
+                    try {
+                        for (p in app.data) {
+                            val rel = p.trim('/')
+                            if (rel.isNotEmpty() && rel.split('/').none { it == ".." || it == "." }) {
+                                val srcDir = File(alpine.root, rel)
+                                if (srcDir.exists()) {
+                                    val bak = File(srcDir.path + ".move-bak")
+                                    alpine.removeGuestHost(bak)
+                                    if (srcDir.renameTo(bak)) backups += srcDir to bak else alpine.removeGuestHost(srcDir)
+                                }
+                            }
+                        }
+                        val lib = apps.libraryDir(app, cfg, alpine)?.canonicalFile
+                        apps.dataDir(app).listFiles().orEmpty().filter { lib == null || it.canonicalFile != lib }.forEach { f ->
+                            val bak = File(f.path + ".move-bak")
+                            alpine.removeGuestHost(bak)
+                            if (f.renameTo(bak)) backups += f to bak else alpine.removeGuestHost(f)
+                        }
+                        AppArchive.read(roots, res.body, maxBytes = maxOf(total * 2 + (256L shl 20), 1L shl 30)) { done ->
+                            if (done - shown >= maxOf(total / 20, 32L shl 20)) { shown = done; Jobs.line("  ${mb(done)} of ${mb(total)}") }
+                        }
+                        for ((_, bak) in backups) alpine.removeGuestHost(bak)
+                    } catch (e: Exception) {
+                        for ((orig, bak) in backups) {
+                            alpine.removeGuestHost(orig)
+                            bak.renameTo(orig)
+                        }
+                        throw e
                     }
                     break
                 } finally {
@@ -876,7 +926,9 @@ class ServerService : Service() {
                 alpine.removeGuestHost(it)
             }
         if (deleteLibrary && library != null && library.isDirectory) {
-            val refused = LibraryDeleteCore.refuseWipe(library.path, Storage.volumes(this).map { it.root.path })
+            val protectedRoots = Storage.volumes(this).map { it.root.canonicalFile.path } +
+                listOf(filesDir.canonicalFile.path, alpine.root.canonicalFile.path)
+            val refused = LibraryDeleteCore.refuseWipe(library.path, protectedRoots)
             if (refused != null) {
                 Jobs.line("Kept the library: $refused")
                 return

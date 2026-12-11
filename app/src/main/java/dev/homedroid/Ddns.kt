@@ -126,7 +126,11 @@ class Ddns(ctx: Context) {
         r.method == "POST" && seg.isEmpty() -> upsert(r.json())
         r.method == "POST" && seg.size == 2 && seg[1] == "update" -> {
             if (load().none { it.optString("id") == seg[0] }) Response.error(404, "No such entry")
-            else { tick(true, seg[0]); load().first { it.optString("id") == seg[0] }.let { Response.json(DdnsCore.public(it)) } }
+            else {
+                tick(true, seg[0])
+                load().firstOrNull { it.optString("id") == seg[0] }?.let { Response.json(DdnsCore.public(it)) }
+                    ?: Response.error(404, "No such entry")
+            }
         }
         r.method == "DELETE" && seg.size == 1 || r.method == "POST" && seg.size == 2 && seg[1] == "delete" -> synchronized(this) {
             val list = load()

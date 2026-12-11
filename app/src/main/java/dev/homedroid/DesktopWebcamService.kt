@@ -47,7 +47,10 @@ class DesktopWebcamService : Service() {
     companion object {
         @Volatile var instance: DesktopWebcamService? = null
             private set
-        fun arm(ctx: Context) { ctx.startForegroundService(Intent(ctx, DesktopWebcamService::class.java)) }
+        fun arm(ctx: Context) {
+            if (ctx.checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) return
+            ctx.startForegroundService(Intent(ctx, DesktopWebcamService::class.java))
+        }
         fun stop(ctx: Context) { ctx.stopService(Intent(ctx, DesktopWebcamService::class.java)) }
         fun cameras(ctx: Context): JSONArray = JSONArray().apply {
             val manager = ctx.getSystemService(CameraManager::class.java)
@@ -84,19 +87,27 @@ class DesktopWebcamService : Service() {
     override fun onCreate() {
         super.onCreate()
         thread = HandlerThread("desktop-camera").apply { start() }; handler = Handler(thread.looper)
-        if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) { stopSelf(); return }
+        val nm = getSystemService(NotificationManager::class.java)
+        nm.createNotificationChannel(NotificationChannel("desktop-webcam", "Desktop webcam", NotificationManager.IMPORTANCE_LOW))
+        val open = PendingIntent.getActivity(this, 20, Intent(this, MacroPadActivity::class.java), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        val stop = PendingIntent.getService(this, 21, Intent(this, DesktopWebcamService::class.java).setAction("stop"), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        val notification = Notification.Builder(this, "desktop-webcam").setSmallIcon(R.drawable.ic_stat)
+            .setContentTitle("Desktop webcam ready").setContentText("Paired computers can request the camera")
+            .setContentIntent(open).setOngoing(true).addAction(Notification.Action.Builder(null, "Stop webcam", stop).build()).build()
+        if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            runCatching { startForeground(8, notification) }
+            stopSelf()
+            return
+        }
         try {
-            val nm = getSystemService(NotificationManager::class.java)
-            nm.createNotificationChannel(NotificationChannel("desktop-webcam", "Desktop webcam", NotificationManager.IMPORTANCE_LOW))
-            val open = PendingIntent.getActivity(this, 20, Intent(this, MacroPadActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
-            val stop = PendingIntent.getService(this, 21, Intent(this, DesktopWebcamService::class.java).setAction("stop"), PendingIntent.FLAG_IMMUTABLE)
-            val notification = Notification.Builder(this, "desktop-webcam").setSmallIcon(R.drawable.ic_stat)
-                .setContentTitle("Desktop webcam ready").setContentText("Paired computers can request the camera")
-                .setContentIntent(open).setOngoing(true).addAction(Notification.Action.Builder(null, "Stop webcam", stop).build()).build()
             if (Build.VERSION.SDK_INT >= 30) startForeground(8, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA)
             else startForeground(8, notification)
             instance = this
-        } catch (e: Exception) { Jobs.line("Desktop webcam could not start: ${e.message}"); stopSelf() }
+        } catch (e: Exception) {
+            Jobs.line("Desktop webcam could not start: ${e.message}")
+            runCatching { startForeground(8, notification) }
+            stopSelf()
+        }
     }
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == "stop") stopSelf()
@@ -317,17 +328,28 @@ class DesktopWebcamService : Service() {
     private fun finish(c: Capture) {
         c.active = false; c.ready.complete("Webcam stopped")
         synchronized(c.lock) { c.lock.notifyAll() }
-        handler.post {
+        val cleanup = Runnable {
             closePipeline(c); c.frame = null
             c.pending?.complete(Response.error(409, "Webcam stopped")); c.pending = null
             CameraOwnership.release(c)
             synchronized(this) { if (current === c) current = null }
         }
+        if (!handler.post(cleanup)) cleanup.run()
     }
     override fun onDestroy() {
-        stopping = true
-        if (instance === this) instance = null
-        stopStream(); handler.post { thread.quitSafely() }; encoder.shutdown()
+        val activeCapture = synchronized(this) {
+            stopping = true
+            if (instance === this) instance = null
+            current
+        }
+        activeCapture?.let(::finish)
+        if (!handler.post {
+                encoder.shutdown()
+                thread.quitSafely()
+            }) {
+            encoder.shutdown()
+            thread.quitSafely()
+        }
         super.onDestroy()
     }
 }

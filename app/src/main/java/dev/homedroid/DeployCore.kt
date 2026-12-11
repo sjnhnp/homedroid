@@ -203,8 +203,7 @@ object Pipelines {
  * running, passed or failed.
  */
 class PipelineRuns(private val dir: File, private val keep: Int = 20, private val clock: () -> Long = System::currentTimeMillis) {
-    @Synchronized
-    fun create(trigger: String, steps: List<PipelineStep>): JSONObject {
+    fun create(trigger: String, steps: List<PipelineStep>): JSONObject = synchronized(RUNS_LOCK) {
         dir.mkdirs()
         val now = clock()
         // Sortable by name: millisecond time, then a random suffix.
@@ -213,26 +212,27 @@ class PipelineRuns(private val dir: File, private val keep: Int = 20, private va
             .put("steps", JSONArray().apply { steps.forEach { put(JSONObject().put("name", it.name).put("status", "pending").put("ms", 0).put("log", "")) } })
         save(run)
         prune()
-        return run
+        run
     }
 
-    @Synchronized
     fun save(run: JSONObject) {
-        val f = file(run.getString("id")) ?: return
-        val tmp = File(f.path + ".tmp")
-        tmp.writeText(run.toString())
-        tmp.renameTo(f)
+        synchronized(RUNS_LOCK) {
+            val f = file(run.getString("id")) ?: return
+            writeDurably(f, run.toString().toByteArray())
+        }
     }
 
-    @Synchronized
-    fun get(id: String): JSONObject? = file(id)?.takeIf { it.isFile }?.let { try { JSONObject(it.readText()) } catch (_: Exception) { null } }
+    fun get(id: String): JSONObject? = synchronized(RUNS_LOCK) {
+        file(id)?.takeIf { it.isFile }?.let { try { JSONObject(it.readText()) } catch (_: Exception) { null } }
+    }
 
     /** Newest first, without step logs. */
-    @Synchronized
-    fun list(): List<JSONObject> = ids().asReversed().mapNotNull(::get).map { r ->
-        JSONObject(r.toString()).apply {
-            val steps = getJSONArray("steps")
-            for (i in 0 until steps.length()) steps.getJSONObject(i).remove("log")
+    fun list(): List<JSONObject> = synchronized(RUNS_LOCK) {
+        ids().asReversed().mapNotNull(::get).map { r ->
+            JSONObject(r.toString()).apply {
+                val steps = getJSONArray("steps")
+                for (i in 0 until steps.length()) steps.getJSONObject(i).remove("log")
+            }
         }
     }
 
@@ -244,6 +244,7 @@ class PipelineRuns(private val dir: File, private val keep: Int = 20, private va
     private fun file(id: String) = if (ID.matches(id)) File(dir, "$id.json") else null
 
     companion object {
+        private val RUNS_LOCK = Any()
         private val ID = Regex("[0-9]{13}-[0-9a-f]{4}")
         const val MAX_STEP_LOG = 64 * 1024
 
@@ -357,8 +358,9 @@ object UploadArchive {
         if (!only.isDirectory || Files.isSymbolicLink(only.toPath())) return
         val tmp = File(dest.parentFile, dest.name + ".hoist")
         if (tmp.exists() || !only.renameTo(tmp)) return
-        dest.delete()
-        tmp.renameTo(dest)
+        if (!dest.delete() || !tmp.renameTo(dest)) {
+            if (dest.isDirectory) tmp.renameTo(only)
+        }
     }
 
     private class Writer(val root: File, val maxBytes: Long) {

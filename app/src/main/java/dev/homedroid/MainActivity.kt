@@ -67,6 +67,7 @@ class MainActivity : MobileActivity() {
     private var standbySince = 0L
     private var standbyStep = -1L
     private var lastBattery = ""
+    @Volatile private var cachedIps: List<String>? = null
     private var swallowGesture = false
 
     private val worker = Executors.newSingleThreadExecutor()
@@ -75,9 +76,10 @@ class MainActivity : MobileActivity() {
     private val tick = object : Runnable {
         override fun run() {
             checkStandby()
-            if (standby == null) refresh()
-            sampleVitals() // standby shows the battery too
-            ui.postDelayed(this, 2000)
+            val inStandby = standby != null
+            if (!inStandby) refresh()
+            sampleVitals(batteryOnly = inStandby)
+            ui.postDelayed(this, if (inStandby) 30_000L else 2000L)
         }
     }
 
@@ -216,7 +218,7 @@ class MainActivity : MobileActivity() {
         return hero
     }
 
-    private fun dashboardUrl(): String? = Device.localIps().firstOrNull()?.let { "http://$it:${cfg.dashboardPort}" }
+    private fun dashboardUrl(): String? = (cachedIps ?: Device.localIps()).firstOrNull()?.let { "http://$it:${cfg.dashboardPort}" }
 
     private fun share() {
         val address = dashboardUrl() ?: return design.snackbar(getString(R.string.home_connect_wifi_share))
@@ -516,16 +518,22 @@ class MainActivity : MobileActivity() {
         toggle.icon = if (on) Icon.Stop else Icon.Power
     }
 
-    private fun sampleVitals() {
+    private fun sampleVitals(batteryOnly: Boolean = false) {
         if (sampling) return
         sampling = true
         try {
             worker.execute {
                 val dev = Device(this)
-                val m = runCatching { Metrics.sample(this) }.getOrNull()
+                cachedIps = dev.ips
+                val m = if (batteryOnly) null else runCatching { Metrics.sample(this) }.getOrNull()
                 runOnUiThread {
                     sampling = false
-                    if (!isFinishing && !isDestroyed) showVitals(dev, m)
+                    if (!isFinishing && !isDestroyed) {
+                        if (batteryOnly) {
+                            val pct = dev.batteryPercent
+                            lastBattery = if (pct < 0) "" else if (dev.charging) getString(R.string.home_battery_level_charging, pct) else getString(R.string.home_battery_level, pct)
+                        } else showVitals(dev, m)
+                    }
                 }
             }
         } catch (_: java.util.concurrent.RejectedExecutionException) { sampling = false }

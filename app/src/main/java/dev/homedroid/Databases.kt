@@ -80,8 +80,10 @@ class Databases(
         }
     }
 
+    private val docsLock = Any()
+
     fun close() {
-        synchronized(this) { docs?.close(); docs = null }
+        synchronized(docsLock) { docs?.close(); docs = null }
         timer.shutdownNow()
     }
 
@@ -89,6 +91,10 @@ class Databases(
         block()
     } catch (e: IllegalArgumentException) {
         Response.error(400, e.message ?: "invalid request")
+    } catch (e: org.json.JSONException) {
+        Response.error(400, "invalid JSON")
+    } catch (_: java.util.concurrent.RejectedExecutionException) {
+        Response.error(503, "Database service is stopping")
     } catch (_: OperationCanceledException) {
         Response.error(408, "Stopped after $TIMEOUT_S seconds; narrow the query down")
     } catch (_: SQLiteDatabaseLockedException) {
@@ -99,7 +105,7 @@ class Databases(
 
     // --- finding database files ----------------------------------------------------------
 
-    private var listed: Pair<Long, JSONArray>? = null
+    @Volatile private var listed: Pair<Long, JSONArray>? = null
 
     @Synchronized
     private fun list(refresh: Boolean): JSONArray {
@@ -366,7 +372,8 @@ class Databases(
     private var docs: SQLiteDatabase? = null
     private var json1 = true
 
-    @Synchronized
+    private fun <T> withDocs(block: (SQLiteDatabase) -> T): T = synchronized(docsLock) { block(docsDb()) }
+
     private fun docsDb(): SQLiteDatabase = docs ?: SQLiteDatabase.openDatabase(
         File(docsDir.apply { mkdirs() }, "docs.sqlite").path, null,
         SQLiteDatabase.CREATE_IF_NECESSARY or SQLiteDatabase.OPEN_READWRITE or SQLiteDatabase.NO_LOCALIZED_COLLATORS, KEEP_FILES,
@@ -379,18 +386,16 @@ class Databases(
     private fun exists(db: SQLiteDatabase, col: String) =
         strings(db, "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?", listOf(Docs.PREFIX + col)).isNotEmpty()
 
-    private fun collections(): JSONArray {
-        val db = docsDb()
+    private fun collections(): JSONArray = withDocs { db ->
         val names = strings(db, "SELECT name FROM sqlite_master WHERE type = 'table' AND substr(name, 1, ${Docs.PREFIX.length}) = ? ORDER BY name", listOf(Docs.PREFIX))
-        return jsonArray(names.map { it.removePrefix(Docs.PREFIX) }.map { col ->
+        jsonArray(names.map { it.removePrefix(Docs.PREFIX) }.map { col ->
             JSONObject().put("name", col).put("count", strings(db, "SELECT count(*) FROM ${Docs.table(col)}").first().toLong())
         })
     }
 
-    private fun findDocs(col: String, q: Map<String, String>): Response {
+    private fun findDocs(col: String, q: Map<String, String>): Response = withDocs { db ->
         val table = Docs.table(col)
-        val db = docsDb()
-        if (!exists(db, col)) return Response.error(404, "No collection $col")
+        if (!exists(db, col)) return@withDocs Response.error(404, "No collection $col")
         val filter = q["q"]?.takeIf { it.isNotBlank() }?.let(::JSONObject) ?: JSONObject()
         val limit = (q["limit"]?.toIntOrNull() ?: 50).coerceIn(1, MAX_PAGE)
         val offset = (q["offset"]?.toLongOrNull() ?: 0).coerceAtLeast(0)
@@ -407,19 +412,17 @@ class Databases(
             }
             all.drop(offset.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()).take(limit) to all.size.toLong()
         }
-        return Response.json(JSONObject().put("collection", col).put("total", total).put("offset", offset).put("limit", limit).put("items", jsonArray(items)))
+        Response.json(JSONObject().put("collection", col).put("total", total).put("offset", offset).put("limit", limit).put("items", jsonArray(items)))
     }
 
-    private fun getDoc(col: String, id: String): JSONObject? {
-        val db = docsDb()
-        if (!exists(db, col)) return null
-        return cursor(db, "SELECT id, data, created, updated FROM ${Docs.table(col)} WHERE id = ?", listOf(id)).use { c ->
+    private fun getDoc(col: String, id: String): JSONObject? = withDocs { db ->
+        if (!exists(db, col)) return@withDocs null
+        cursor(db, "SELECT id, data, created, updated FROM ${Docs.table(col)} WHERE id = ?", listOf(id)).use { c ->
             if (c.moveToFirst()) Docs.output(c.getString(0), c.getString(1), c.getLong(2), c.getLong(3)) else null
         }
     }
 
-    private fun insertDoc(col: String, body: JSONObject): Response {
-        val db = docsDb()
+    private fun insertDoc(col: String, body: JSONObject): Response = withDocs { db ->
         db.execSQL(Docs.create(col))
         val id = body.optString("_id").ifEmpty { UUID.randomUUID().toString().replace("-", "") }.let(Docs::id)
         val now = System.currentTimeMillis()
@@ -429,34 +432,32 @@ class Databases(
                 bind(st, listOf(id, data, now, now)); st.executeInsert()
             }
         } catch (_: SQLiteConstraintException) {
-            return Response.error(409, "A document $id already exists in $col")
+            return@withDocs Response.error(409, "A document $id already exists in $col")
         }
-        return Response.json(Docs.output(id, data, now, now), 201)
+        Response.json(Docs.output(id, data, now, now), 201)
     }
 
-    private fun replaceDoc(col: String, id: String, body: JSONObject): Response {
-        val db = docsDb()
-        if (!exists(db, col)) return Response.error(404, "No collection $col")
+    private fun replaceDoc(col: String, id: String, body: JSONObject): Response = withDocs { db ->
+        if (!exists(db, col)) return@withDocs Response.error(404, "No collection $col")
         val now = System.currentTimeMillis()
         val data = Docs.clean(body).toString()
         val changed = db.compileStatement("UPDATE ${Docs.table(col)} SET data = ?, updated = ? WHERE id = ?").use { st ->
             bind(st, listOf(data, now, id)); st.executeUpdateDelete()
         }
-        return if (changed == 0) Response.error(404, "No document $id") else Response.json(getDoc(col, id)!!)
+        if (changed == 0) Response.error(404, "No document $id")
+        else getDoc(col, id)?.let { Response.json(it) } ?: Response.error(404, "No document $id")
     }
 
-    private fun deleteDoc(col: String, id: String): Response {
-        val db = docsDb()
-        if (!exists(db, col)) return Response.error(404, "No collection $col")
+    private fun deleteDoc(col: String, id: String): Response = withDocs { db ->
+        if (!exists(db, col)) return@withDocs Response.error(404, "No collection $col")
         val changed = db.compileStatement("DELETE FROM ${Docs.table(col)} WHERE id = ?").use { st -> bind(st, listOf(id)); st.executeUpdateDelete() }
-        return if (changed == 0) Response.error(404, "No document $id") else Response.ok()
+        if (changed == 0) Response.error(404, "No document $id") else Response.ok()
     }
 
-    private fun dropCollection(col: String): Response {
-        val db = docsDb()
-        if (!exists(db, col)) return Response.error(404, "No collection $col")
+    private fun dropCollection(col: String): Response = withDocs { db ->
+        if (!exists(db, col)) return@withDocs Response.error(404, "No collection $col")
         db.execSQL("DROP TABLE ${Docs.table(col)}")
-        return Response.ok()
+        Response.ok()
     }
 
     companion object {

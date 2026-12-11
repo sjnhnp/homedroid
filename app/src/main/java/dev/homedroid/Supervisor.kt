@@ -49,7 +49,9 @@ class Supervisor internal constructor(
     @Volatile var daemons: List<Daemon> = specs.map { Daemon(it) }; private set
     private var stopped = false
 
-    fun start() = daemons.forEach { it.start() }
+    @Synchronized fun start() {
+        if (!stopped) daemons.forEach { it.start() }
+    }
 
     /** Sends SIGTERM to everything, then SIGKILLs whatever is still alive after a grace period. */
     @Synchronized fun stop() {
@@ -121,7 +123,7 @@ class Supervisor internal constructor(
         @Volatile private var pgid = 0
         @Volatile private var stopping = false
         @Volatile private var restartRequested = false
-        private var thread: Thread? = null
+        @Volatile private var thread: Thread? = null
 
         fun start() {
             thread = Thread(::loop, "sv-${spec.name}").apply { isDaemon = true; start() }
@@ -138,6 +140,7 @@ class Supervisor internal constructor(
             restartRequested = true
             log.add("! restart requested")
             if (!killGroup(force = false)) process?.destroy()
+            if (state == State.BACKOFF) thread?.interrupt()
         }
 
         fun isAlive(): Boolean = thread?.isAlive == true || process?.isAlive == true
@@ -194,7 +197,18 @@ class Supervisor internal constructor(
                 try {
                     Thread.sleep(backoff)
                 } catch (_: InterruptedException) {
+                    if (stopping) break
+                    if (restartRequested) {
+                        restartRequested = false
+                        backoff = MIN_BACKOFF_MS
+                        continue
+                    }
                     break
+                }
+                if (restartRequested) {
+                    restartRequested = false
+                    backoff = MIN_BACKOFF_MS
+                    continue
                 }
                 backoff = (backoff * 2).coerceAtMost(MAX_BACKOFF_MS)
             }
@@ -207,26 +221,34 @@ class Supervisor internal constructor(
             pb.environment().putAll(spec.env)
             val p = pb.start()
             process = p
-            // setsid either execs in place or (Android 11/12 toybox) forks; see Setsid.
-            pgid = groupOf(pidOf(p))
-            if (stopping) signalStop()
-            state = State.RUNNING
-            p.outputStream.close()
-
-            // Buffered: lines reach storage every few seconds, and the rest when the output ends.
-            val out = openLog(File(logsDir, "${spec.name}.log"))
+            var rc = -1
             try {
-                p.inputStream.bufferedReader().forEachLine { line ->
-                    log.add(line)
-                    out.append(line)
+                // setsid either execs in place or (Android 11/12 toybox) forks; see Setsid.
+                pgid = groupOf(pidOf(p))
+                if (stopping) signalStop()
+                state = State.RUNNING
+                p.outputStream.close()
+
+                // Buffered: lines reach storage every few seconds, and the rest when the output ends.
+                val out = openLog(File(logsDir, "${spec.name}.log"))
+                try {
+                    p.inputStream.bufferedReader().forEachLine { line ->
+                        log.add(line)
+                        out.append(line)
+                    }
+                } finally {
+                    runCatching { out.close() }
                 }
             } finally {
-                out.close()
+                if (p.isAlive) {
+                    if (!killGroup(force = false)) runCatching { p.destroy() }
+                }
+                rc = waitForUninterruptibly(p)
+                // Don't leave anything the daemon spawned running into the next attempt.
+                killGroup(force = true)
+                runCatching { if (p.isAlive) p.destroyForcibly() }
+                pgid = 0
             }
-            val rc = waitForUninterruptibly(p)
-            // Don't leave anything the daemon spawned running into the next attempt.
-            killGroup(force = true)
-            pgid = 0
             return rc
         }
 

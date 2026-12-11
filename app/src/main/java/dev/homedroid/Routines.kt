@@ -43,7 +43,7 @@ class Routines(context: Context, private val ai: Ai) {
 
     fun start() { scheduler.scheduleWithFixedDelay(::tick, 30, 30, TimeUnit.SECONDS) }
 
-    fun stop() { scheduler.shutdownNow(); worker.shutdownNow() }
+    fun stop() { scheduler.shutdownNow(); worker.shutdownNow(); Speaker.shutdown() }
 
     // --- storage --------------------------------------------------------------------------
 
@@ -52,18 +52,24 @@ class Routines(context: Context, private val ai: Ai) {
     } catch (_: Exception) { mutableListOf() }
 
     @Synchronized private fun save(list: List<JSONObject>) {
-        File(dir, "routines.json.tmp").apply { writeText(JSONArray(list).toString()) }.renameTo(file)
+        writeDurably(file, JSONArray(list).toString().toByteArray())
     }
 
     @Synchronized private fun update(id: String, change: (JSONObject) -> Unit) = save(all().onEach { if (it.optString("id") == id) change(it) })
+
+    @Synchronized private fun deleteRoutine(id: String) = save(all().filter { it.optString("id") != id })
 
     @Synchronized private fun briefs(): MutableList<JSONObject> = try {
         JSONArray(briefsFile.readText()).let { a -> (0 until a.length()).map(a::getJSONObject).toMutableList() }
     } catch (_: Exception) { mutableListOf() }
 
     @Synchronized private fun saveBriefs(list: List<JSONObject>) {
-        File(dir, "briefs.json.tmp").apply { writeText(JSONArray(list.take(100)).toString()) }.renameTo(briefsFile)
+        writeDurably(briefsFile, JSONArray(list.take(100)).toString().toByteArray())
     }
+
+    @Synchronized private fun prependBrief(brief: JSONObject) = saveBriefs(listOf(brief) + briefs())
+
+    @Synchronized private fun deleteBrief(id: String) = saveBriefs(briefs().filter { it.optString("id") != id })
 
     // --- the clock ------------------------------------------------------------------------
 
@@ -82,17 +88,22 @@ class Routines(context: Context, private val ai: Ai) {
         }
     }
 
-    private fun enqueue(id: String) = worker.execute {
-        val r = all().firstOrNull { it.optString("id") == id } ?: return@execute
-        running = id
-        val started = System.currentTimeMillis()
-        val brief = try { run(r) } catch (e: Exception) {
-            JSONObject().put("error", e.message ?: e.javaClass.simpleName)
-        } finally { running = null }
-        brief.put("id", started.toString()).put("routine", id).put("name", r.optString("name")).put("time", started)
-            .put("seconds", (System.currentTimeMillis() - started) / 1000)
-        saveBriefs(listOf(brief) + briefs())
-        update(id) { it.put("lastRun", started).put("lastError", brief.opt("error") ?: JSONObject.NULL) }
+    private fun enqueue(id: String) {
+        try {
+            worker.execute {
+                val r = all().firstOrNull { it.optString("id") == id } ?: return@execute
+                running = id
+                val started = System.currentTimeMillis()
+                val brief = try { run(r) } catch (e: Exception) {
+                    JSONObject().put("error", e.message ?: e.javaClass.simpleName)
+                } finally { running = null }
+                brief.put("id", started.toString()).put("routine", id).put("name", r.optString("name")).put("time", started)
+                    .put("seconds", (System.currentTimeMillis() - started) / 1000)
+                prependBrief(brief)
+                update(id) { it.put("lastRun", started).put("lastError", brief.opt("error") ?: JSONObject.NULL) }
+            }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+        }
     }
 
     // --- one run ----------------------------------------------------------------------------
@@ -142,7 +153,7 @@ class Routines(context: Context, private val ai: Ai) {
         .put(JSONObject().put("role", "user").put("content", user))
 
     private fun label(s: JSONObject) = when (s.optString("type")) {
-        "rss", "web" -> URL(s.optString("url")).host.removePrefix("www.")
+        "rss", "web" -> runCatching { URL(s.optString("url")).host.removePrefix("www.") }.getOrNull().orEmpty().ifEmpty { "Web" }
         "weather" -> "Weather"
         "phone" -> "Phone"
         "email" -> "Email"
@@ -227,7 +238,14 @@ class Routines(context: Context, private val ai: Ai) {
 
     /** Logs in over TLS (checking the server's certificate and name), runs [block], logs out. */
     private fun <T> imap(host: String, port: Int, user: String, pass: String, block: ((String) -> List<RoutineText.ImapResponse>) -> T): T {
-        val socket = SSLSocketFactory.getDefault().createSocket(host, port) as SSLSocket
+        val plain = java.net.Socket()
+        plain.connect(java.net.InetSocketAddress(host, port), 10_000)
+        val socket = try {
+            (SSLSocketFactory.getDefault() as SSLSocketFactory).createSocket(plain, host, port, true) as SSLSocket
+        } catch (e: Exception) {
+            runCatching { plain.close() }
+            throw e
+        }
         socket.use {
             socket.soTimeout = 20_000
             socket.startHandshake()
@@ -326,10 +344,10 @@ class Routines(context: Context, private val ai: Ai) {
                 if (!ai.cfg.enabled) return Response.error(409, "Turn on AI first")
                 enqueue(seg[1]); Response.ok()
             }
-            r.method == "DELETE" && seg.size == 2 && seg[0] == "routines" -> { save(all().filter { it.optString("id") != seg[1] }); Response.ok() }
+            r.method == "DELETE" && seg.size == 2 && seg[0] == "routines" -> { deleteRoutine(seg[1]); Response.ok() }
             r.method == "GET" && seg == listOf("briefs") -> Response.json(JSONArray(briefs().take(50)))
             r.method == "DELETE" && seg == listOf("briefs") -> { saveBriefs(emptyList()); Response.ok() }
-            r.method == "DELETE" && seg.size == 2 && seg[0] == "briefs" -> { saveBriefs(briefs().filter { it.optString("id") != seg[1] }); Response.ok() }
+            r.method == "DELETE" && seg.size == 2 && seg[0] == "briefs" -> { deleteBrief(seg[1]); Response.ok() }
             else -> Response.error(404, "No such routines endpoint")
         }
     }
@@ -371,17 +389,20 @@ class Routines(context: Context, private val ai: Ai) {
         }
         val speak = b.optString("speak")
         if (speak.isNotEmpty() && speak != "self" && Cluster.instance?.state?.peer(speak) == null) return Response.error(400, "Pick a phone in the cluster to speak on")
-        val list = all()
-        val id = b.optString("id").takeIf { i -> list.any { it.optString("id") == i } } ?: System.currentTimeMillis().toString(36)
-        val old = list.firstOrNull { it.optString("id") == id }
-        val r = JSONObject().put("id", id).put("name", name).put("enabled", b.optBoolean("enabled", true))
-            .put("schedule", schedule.toJson()).put("sources", sources).put("instruction", b.optString("instruction").take(2000))
-            .put("model", model).put("cloudEmail", b.optBoolean("cloudEmail")).put("speak", speak)
-            .put("ntfy", b.optBoolean("ntfy")).put("telegram", b.optBoolean("telegram"))
-            .put("nextRun", schedule.next(ZonedDateTime.now()).toInstant().toEpochMilli())
-            .put("lastRun", old?.optLong("lastRun") ?: 0).put("lastError", old?.opt("lastError") ?: JSONObject.NULL)
-        save(list.filter { it.optString("id") != id } + r)
-        return Response.json(r)
+        val saved = synchronized(this) {
+            val list = all()
+            val id = b.optString("id").takeIf { i -> list.any { it.optString("id") == i } } ?: System.currentTimeMillis().toString(36)
+            val old = list.firstOrNull { it.optString("id") == id }
+            val r = JSONObject().put("id", id).put("name", name).put("enabled", b.optBoolean("enabled", true))
+                .put("schedule", schedule.toJson()).put("sources", sources).put("instruction", b.optString("instruction").take(2000))
+                .put("model", model).put("cloudEmail", b.optBoolean("cloudEmail")).put("speak", speak)
+                .put("ntfy", b.optBoolean("ntfy")).put("telegram", b.optBoolean("telegram"))
+                .put("nextRun", schedule.next(ZonedDateTime.now()).toInstant().toEpochMilli())
+                .put("lastRun", old?.optLong("lastRun") ?: 0).put("lastError", old?.opt("lastError") ?: JSONObject.NULL)
+            save(list.filter { it.optString("id") != id } + r)
+            r
+        }
+        return Response.json(saved)
     }
 
     private fun saveSettings(b: JSONObject): Response {
@@ -402,7 +423,10 @@ class Routines(context: Context, private val ai: Ai) {
             val topic = m.optString("topic").trim()
             if (topic.isNotEmpty() && !Regex("[A-Za-z0-9_-]{1,64}").matches(topic)) return Response.error(400, "Topics use letters, digits, - and _")
             e.putString("ntfy_server", server).putString("ntfy_topic", topic)
-            m.optString("token").takeIf { it.isNotEmpty() }?.let { e.putString("ntfy_token", it) }
+            m.optString("token").takeIf { it.isNotEmpty() }?.let { tok ->
+                if (tok.any { it.isISOControl() } || tok.length > 512) return Response.error(400, "Invalid ntfy token")
+                e.putString("ntfy_token", tok)
+            }
         }
         b.optJSONObject("telegram")?.let { m ->
             val chat = m.optString("chat").trim()
@@ -434,8 +458,14 @@ class Routines(context: Context, private val ai: Ai) {
 
 /** Text-to-speech on this phone's speaker, at media volume. */
 object Speaker {
-    private var tts: TextToSpeech? = null
+    @Volatile private var tts: TextToSpeech? = null
     @Volatile private var ready = false
+
+    @Synchronized fun shutdown() {
+        runCatching { tts?.shutdown() }
+        tts = null
+        ready = false
+    }
 
     /** Speaks [text] (markdown removed), queued in pieces the engine accepts; returns an error, or null. */
     @Synchronized fun say(ctx: Context, text: String): String? {

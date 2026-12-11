@@ -41,8 +41,10 @@ class BatteryGuard(context: Context, private val cfg: Config) {
     /** Stops the clock. A guard that was on asks the plug to switch on first, so a stopped server never leaves the charger cut. */
     @Synchronized fun stop() {
         val s = synchronized(lock) { settings() }
-        release(BatteryGuardCore.releaseUrl(cfg.batteryGuardEnabled, false, s, s), s.method)
+        val t = release(BatteryGuardCore.releaseUrl(cfg.batteryGuardEnabled, false, s, s), s.method)
         clock?.shutdownNow(); clock = null
+        // Wait briefly so stopping ServerService doesn't abort the plug-ON request and leave the phone discharging.
+        runCatching { t?.join(2500) }
     }
 
     /** Turns the guard on or off (the module card's switch), switching the plug on when it goes off. */
@@ -61,12 +63,12 @@ class BatteryGuard(context: Context, private val cfg: Config) {
      * Best effort, off the caller's thread: asks the plug at [url] to switch on. Runs on its own
      * thread rather than the clock, which may be shutting down.
      */
-    private fun release(url: String?, method: String) {
-        if (url == null) return
-        Thread({
+    private fun release(url: String?, method: String): Thread? {
+        if (url == null) return null
+        return Thread({
             val outcome = BatteryGuardPlug.request(url, method)
             Jobs.line("Battery guard: stopped, asked the plug to switch on" + if (outcome.ok) "" else " (${outcome.text}); check that the charger has power")
-        }, "battery-guard-release").apply { isDaemon = true }.start()
+        }, "battery-guard-release").apply { isDaemon = true; start() }
     }
 
     @Synchronized private fun running() = clock

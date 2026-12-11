@@ -70,12 +70,16 @@ object Storage {
 
     fun requestAccess(activity: Activity) {
         if (Build.VERSION.SDK_INT >= 30) {
-            activity.startActivity(
-                Intent(
-                    Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
-                    Uri.parse("package:${activity.packageName}"),
+            try {
+                activity.startActivity(
+                    Intent(
+                        Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                        Uri.parse("package:${activity.packageName}"),
+                    )
                 )
-            )
+            } catch (_: android.content.ActivityNotFoundException) {
+                activity.startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
+            }
         } else {
             activity.requestPermissions(
                 arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE, Manifest.permission.WRITE_EXTERNAL_STORAGE),

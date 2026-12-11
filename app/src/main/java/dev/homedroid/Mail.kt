@@ -27,7 +27,13 @@ class Mail(private val cfg: Config, private val apps: Apps, private val alpine: 
     private val dir get() = File(alpine.root, "var/lib/stalwart")
     private val setupDir get() = File(dir, "setup")
     private val cliLock = Any()
-    private val pool = Executors.newFixedThreadPool(6) { r -> Thread(r, "mail-check").apply { isDaemon = true } }
+    private val checkPool = Executors.newFixedThreadPool(3) { r -> Thread(r, "mail-check").apply { isDaemon = true } }
+    private val dohPool = Executors.newFixedThreadPool(6) { r -> Thread(r, "mail-doh").apply { isDaemon = true } }
+
+    fun stop() {
+        checkPool.shutdownNow()
+        dohPool.shutdownNow()
+    }
 
     private val app get() = apps.catalog.firstOrNull { it.id == APP }
 
@@ -222,7 +228,7 @@ class Mail(private val cfg: Config, private val apps: Apps, private val alpine: 
         tasks += Callable { tlsCheck(s) }
         tasks += Callable { networkChecks(s) }
         tasks += Callable { dnsChecks(s) }
-        for (f in pool.invokeAll(tasks, 40, TimeUnit.SECONDS)) {
+        for (f in checkPool.invokeAll(tasks, 40, TimeUnit.SECONDS)) {
             try { out += f.get() } catch (_: Exception) { }
         }
         val counts = out.groupingBy { it.status }.eachCount()
@@ -256,7 +262,13 @@ class Mail(private val cfg: Config, private val apps: Apps, private val alpine: 
             val self = cert.subjectX500Principal == cert.issuerX500Principal
             val expired = cert.notAfter.time < System.currentTimeMillis()
             val names = cert.subjectAlternativeNames.orEmpty().mapNotNull { it.getOrNull(1) as? String }
-            val matches = names.any { n -> n.equals(s.hostname, true) || n.startsWith("*.") && s.hostname.endsWith(n.drop(1)) }
+            val matches = names.any { n ->
+                n.equals(s.hostname, true) ||
+                    (n.startsWith("*.") &&
+                        s.hostname.endsWith(n.drop(1), ignoreCase = true) &&
+                        s.hostname.length > n.length - 1 &&
+                        '.' !in s.hostname.substring(0, s.hostname.length - (n.length - 1)))
+            }
             val until = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).format(cert.notAfter)
             listOf(when {
                 expired -> Check("tls", "tls", title, "fail", "The certificate expired on $until.", "Install a new certificate with the Mail page's certificate form.")
@@ -312,13 +324,13 @@ class Mail(private val cfg: Config, private val apps: Apps, private val alpine: 
     private fun dnsChecks(s: MailCore.Setup): List<Check> {
         val records = MailCore.dnsRecords(s, dkimKeys(s))
         val futures = records.map { rec ->
-            rec to pool.submit<List<String>?> { dohAnswers(rec.name, rec.type) }
+            rec to if (rec.pending) null else dohPool.submit<List<String>?> { dohAnswers(rec.name, rec.type) }
         }
         return futures.map { (rec, f) ->
             val group = "dns"
             val title = "${rec.type} ${rec.name}"
             val optional = rec.group == "optional"
-            if (rec.pending) return@map Check("dns-${rec.id}", group, title, if (optional) "info" else "warn", "Not ready yet: ${rec.note}")
+            if (rec.pending || f == null) return@map Check("dns-${rec.id}", group, title, if (optional) "info" else "warn", "Not ready yet: ${rec.note}")
             val answers = try { f.get(15, TimeUnit.SECONDS) } catch (_: Exception) { null }
                 ?: return@map Check("dns-${rec.id}", group, title, "warn", "Couldn't look this up (no internet, or the DNS service didn't answer).")
             when (val state = MailCore.compare(rec, answers)) {
@@ -333,9 +345,11 @@ class Mail(private val cfg: Config, private val apps: Apps, private val alpine: 
         for (url in DdnsCore.IPV4_SOURCES) {
             try {
                 val c = URL(url).openConnection() as HttpURLConnection
-                c.connectTimeout = 4000; c.readTimeout = 4000
-                val text = c.inputStream.use { it.readBytes() }.toString(Charsets.UTF_8)
-                DdnsCore.parseIp(text, v6 = false)?.let { return it }
+                try {
+                    c.connectTimeout = 4000; c.readTimeout = 4000
+                    val text = c.inputStream.use { it.readBytes() }.toString(Charsets.UTF_8)
+                    DdnsCore.parseIp(text, v6 = false)?.let { return it }
+                } finally { c.disconnect() }
             } catch (_: Exception) { }
         }
         return null
@@ -350,12 +364,14 @@ class Mail(private val cfg: Config, private val apps: Apps, private val alpine: 
         for (base in listOf("https://cloudflare-dns.com/dns-query", "https://dns.google/resolve")) {
             try {
                 val c = URL("$base?name=${URLEncoder.encode(name, "UTF-8")}&type=$type").openConnection() as HttpURLConnection
-                c.connectTimeout = 5000; c.readTimeout = 5000
-                c.setRequestProperty("Accept", "application/dns-json")
-                if (c.responseCode != 200) continue
-                val j = JSONObject(c.inputStream.use { it.readBytes() }.toString(Charsets.UTF_8))
-                val answers = j.optJSONArray("Answer") ?: return emptyList()
-                return (0 until answers.length()).map { answers.getJSONObject(it) }.filter { it.optInt("type") == code }.map { it.getString("data") }
+                try {
+                    c.connectTimeout = 5000; c.readTimeout = 5000
+                    c.setRequestProperty("Accept", "application/dns-json")
+                    if (c.responseCode != 200) continue
+                    val j = JSONObject(c.inputStream.use { it.readBytes() }.toString(Charsets.UTF_8))
+                    val answers = j.optJSONArray("Answer") ?: return emptyList()
+                    return (0 until answers.length()).map { answers.getJSONObject(it) }.filter { it.optInt("type") == code }.map { it.getString("data") }
+                } finally { c.disconnect() }
             } catch (_: Exception) { }
         }
         return null
@@ -435,7 +451,7 @@ class Mail(private val cfg: Config, private val apps: Apps, private val alpine: 
 
     // --- certificate -----------------------------------------------------------------------------------------------
 
-    private fun certificate(body: JSONObject): Response {
+    private fun certificate(body: JSONObject): Response = synchronized(cliLock) {
         val (cert, key) = MailCore.certificate(body).getOrElse { return Response.error(400, it.message ?: "Invalid certificate") }
         val f = File(setupDir, "certificate.json")
         try {
@@ -451,7 +467,7 @@ class Mail(private val cfg: Config, private val apps: Apps, private val alpine: 
         } finally { f.delete() }
         // Listeners pick the certificate up on a restart.
         daemon()?.restart()
-        return Response.ok()
+        Response.ok()
     }
 
     companion object {

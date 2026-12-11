@@ -37,7 +37,13 @@ class CameraService : Service() {
         private const val CHANNEL = "camera"
         private const val STOP = "dev.homedroid.STOP_CAMERA"
         private const val VIEWER_TIMEOUT_MS = 15_000L
-        fun arm(ctx: Context) = ctx.startForegroundService(Intent(ctx, CameraService::class.java))
+        fun arm(ctx: Context) {
+            if (!Config(ctx).cameraEnabled ||
+                ctx.checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED ||
+                ctx.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED
+            ) return
+            ctx.startForegroundService(Intent(ctx, CameraService::class.java))
+        }
         fun stop(ctx: Context) = ctx.stopService(Intent(ctx, CameraService::class.java))
 
         /** Arms the camera again when the server comes back, if the person left it armed (see [CameraArmCore]). */
@@ -110,6 +116,8 @@ class CameraService : Service() {
     private var actualFps: Range<Int>? = null
     private var actualSize: Size? = null
 
+    private val viewerCheck = Runnable { checkViewers() }
+
     override fun onBind(intent: Intent?) = null
 
     override fun onCreate() {
@@ -117,20 +125,25 @@ class CameraService : Service() {
         manager = getSystemService(CameraManager::class.java)
         preferences = CameraPreferences(this)
         store = CaptureStore(directory(this)) { preferences.quotaMb * 1024L * 1024 }
+        store.cleanupOrphans()
         microphone = Microphone(directory(this), store)
         thread.start()
         handler = Handler(thread.looper)
-        if (!Config(this).cameraEnabled || checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED ||
-            checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+        val nm = getSystemService(NotificationManager::class.java)
+        nm.createNotificationChannel(NotificationChannel(CHANNEL, "IPCam", NotificationManager.IMPORTANCE_LOW).apply {
+            setSound(null, null)
+            enableVibration(false)
+        })
+        val permitted = Config(this).cameraEnabled &&
+            checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED &&
+            checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        if (!permitted) {
+            // Always satisfy startForegroundService contract before stopSelf() on Android 12–16.
+            runCatching { startForeground(2, notification("Camera unavailable")) }
             stopSelf()
             return
         }
         try {
-            val nm = getSystemService(NotificationManager::class.java)
-            nm.createNotificationChannel(NotificationChannel(CHANNEL, "IPCam", NotificationManager.IMPORTANCE_LOW).apply {
-                setSound(null, null)
-                enableVibration(false)
-            })
             val notification = notification("Camera ready for remote controls")
             if (Build.VERSION.SDK_INT >= 30) startForeground(2, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
             else startForeground(2, notification)
@@ -143,6 +156,7 @@ class CameraService : Service() {
             handler.post { runCatching { resumeLive() }.onFailure { fail(it.message ?: "Monitoring could not start") } }
         } catch (e: Exception) {
             Jobs.line("Camera could not start: ${e.message}")
+            runCatching { startForeground(2, notification("Camera unavailable")) }
             stopSelf()
         }
     }
@@ -231,7 +245,8 @@ class CameraService : Service() {
                         liveWanted = id
                         if (!busy && !recording && !liveActive) startLive(id)
                         else if (liveActive && selected != id) startLive(id)
-                        handler.postDelayed(::checkViewers, VIEWER_TIMEOUT_MS)
+                        handler.removeCallbacks(viewerCheck)
+                        handler.postDelayed(viewerCheck, VIEWER_TIMEOUT_MS)
                     }
                     "live/stop" -> stopLive()
                     "photo", "record" -> {
@@ -536,7 +551,10 @@ class CameraService : Service() {
     private fun checkViewers() {
         if (liveWanted == null) return
         if (SystemClock.elapsedRealtime() - lastViewer >= VIEWER_TIMEOUT_MS) stopLive()
-        else handler.postDelayed(::checkViewers, VIEWER_TIMEOUT_MS)
+        else {
+            handler.removeCallbacks(viewerCheck)
+            handler.postDelayed(viewerCheck, VIEWER_TIMEOUT_MS)
+        }
     }
 
     private fun liveSize(map: android.hardware.camera2.params.StreamConfigurationMap) =
@@ -693,11 +711,14 @@ class CameraService : Service() {
         speech?.shutdown()
         if (instance === this) instance = null
         handler.post {
-            microphone.stop()
-            finishRecording()
-            cleanup()
-            wakeLock?.release()
-            thread.quitSafely()
+            try {
+                runCatching { microphone.stop() }
+                runCatching { finishRecording() }
+                runCatching { cleanup() }
+            } finally {
+                runCatching { wakeLock?.takeIf { it.isHeld }?.release() }
+                thread.quitSafely()
+            }
         }
         super.onDestroy()
     }

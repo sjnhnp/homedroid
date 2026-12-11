@@ -65,7 +65,7 @@ class WifiRepeater private constructor(private val app: Context) {
      * The user's switch. Returns an explanation if it can't be turned on right now (no permission, no
      * Wi-Fi Direct); the setting is kept either way, so it starts when the problem is fixed.
      */
-    fun setEnabled(on: Boolean): String? {
+    @Synchronized fun setEnabled(on: Boolean): String? {
         cfg.repeaterEnabled = on
         if (!on) { end("off", ""); return null }
         refreshIdle()
@@ -77,7 +77,7 @@ class WifiRepeater private constructor(private val app: Context) {
     }
 
     /** Applies new network settings; a running group is rebuilt with them. */
-    fun configure(name: String?, passphrase: String?, band: String?, allowLan: Boolean?) {
+    @Synchronized fun configure(name: String?, passphrase: String?, band: String?, allowLan: Boolean?) {
         name?.let { cfg.repeaterName = it }
         passphrase?.let { cfg.repeaterPassphrase = it }
         band?.let { cfg.repeaterBand = it }
@@ -93,7 +93,7 @@ class WifiRepeater private constructor(private val app: Context) {
         }
     }
 
-    private fun begin() {
+    @Synchronized private fun begin() {
         refreshIdle()
         if (!supported || !hasPermission()) return
         if (running) return
@@ -103,7 +103,7 @@ class WifiRepeater private constructor(private val app: Context) {
         worker.execute { try { create(gen) } catch (e: Exception) { fail(gen, e.message ?: "Couldn't create the network") } }
     }
 
-    private fun end(newState: String, newMessage: String) {
+    @Synchronized private fun end(newState: String, newMessage: String) {
         running = false
         generation++
         worker.execute { teardown() }
@@ -146,7 +146,9 @@ class WifiRepeater private constructor(private val app: Context) {
     private fun create(gen: Int) {
         if (gen != generation) return
         val m = manager ?: throw IllegalStateException("No Wi-Fi Direct")
-        val ch = channel ?: m.initialize(app, Looper.getMainLooper(), null).also { channel = it }
+        val ch = channel ?: m.initialize(app, Looper.getMainLooper()) {
+            channel = null
+        }.also { channel = it }
             ?: throw IllegalStateException("Wi-Fi Direct isn't available right now")
         val wifiBefore = wifiOnline()
         // A group left over from before (an earlier run, or the system's own) has to go first.
@@ -179,9 +181,15 @@ class WifiRepeater private constructor(private val app: Context) {
         group ?: throw IllegalStateException("The network was created but didn't come up. Try again.")
         if (gen != generation) return
         val addr = addressOf(group) ?: InetAddress.getByName(RepeaterCore.DEFAULT_ADDRESS)
-        val own = ownAddresses()
+        val ownCache = java.util.concurrent.atomic.AtomicReference(ownAddresses())
+        val ownAt = java.util.concurrent.atomic.AtomicLong(System.currentTimeMillis())
+        fun freshOwn(): Set<InetAddress> {
+            val now = System.currentTimeMillis()
+            if (now - ownAt.get() > 10_000L) { ownCache.set(ownAddresses()); ownAt.set(now) }
+            return ownCache.get()
+        }
         val server = ProxyServer(addr, pac = { RepeaterCore.pac(addr.hostAddress.orEmpty()) },
-            policy = { RepeaterCore.allowed(it, cfg.repeaterAllowLan, own) })
+            policy = { RepeaterCore.allowed(it, cfg.repeaterAllowLan, freshOwn()) })
         server.start()
         proxy = server
         address = addr.hostAddress.orEmpty(); iface = group.`interface`.orEmpty()
@@ -205,6 +213,7 @@ class WifiRepeater private constructor(private val app: Context) {
             val ch = channel
             val group = ch?.let { groupInfo(it) }?.takeIf { it.isGroupOwner }
             if (group == null) { fail(gen, "Android closed the Wi-Fi network (Wi-Fi was turned off, or another app took Wi-Fi Direct)."); return }
+            if (gen != generation || !running) return
             clients = clientsOf(group)
         } catch (_: Exception) { }
         worker.schedule({ watch(gen) }, 5, TimeUnit.SECONDS)

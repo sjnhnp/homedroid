@@ -51,8 +51,13 @@ internal class MacroLook(private val ctx: Context, private val assets: MacroAsse
 
     /** Average luminance 0..1 of an image, used to pick readable header colors. */
     fun luminance(bitmap: Bitmap): Float {
-        val small = Bitmap.createScaledBitmap(bitmap, 8, 8, true); var sum = 0f
-        for (x in 0 until 8) for (y in 0 until 8) small.getPixel(x, y).let { sum += 0.2126f * Color.red(it) + 0.7152f * Color.green(it) + 0.0722f * Color.blue(it) }
+        val small = Bitmap.createScaledBitmap(bitmap, 8, 8, true)
+        var sum = 0f
+        try {
+            for (x in 0 until 8) for (y in 0 until 8) small.getPixel(x, y).let { sum += 0.2126f * Color.red(it) + 0.7152f * Color.green(it) + 0.0722f * Color.blue(it) }
+        } finally {
+            if (small !== bitmap) small.recycle()
+        }
         return sum / 64 / 255f
     }
 
@@ -62,8 +67,16 @@ internal class MacroLook(private val ctx: Context, private val assets: MacroAsse
         "oled" -> ColorDrawable(Color.BLACK)
         "gradient" -> GradientDrawable(orientation(look.bgAngle), look.bgColors.toIntArray())
         "image" -> {
-            val src = look.bgImage?.let { bitmap(it, 1280) }
-            if (src == null) ColorDrawable(Color.BLACK) else ImageBackdrop(blur(src, look.blur), look.dim)
+            val id = look.bgImage
+            val bmp = if (id == null) null else {
+                val blurKey = "$id@blur:${look.blur}"
+                bitmaps.get(blurKey) ?: bitmap(id, 1280)?.let { src ->
+                    val b = blur(src, look.blur)
+                    if (look.blur > 0) bitmaps.put(blurKey, b)
+                    b
+                }
+            }
+            if (bmp == null) ColorDrawable(Color.BLACK) else ImageBackdrop(bmp, look.dim)
         }
         else -> null
     }
@@ -78,7 +91,8 @@ internal class MacroLook(private val ctx: Context, private val assets: MacroAsse
         if (amount <= 0) return src
         val scale = 160f / max(src.width, src.height)
         val w = max(8, (src.width * scale).toInt()); val h = max(8, (src.height * scale).toInt())
-        val px = IntArray(w * h).also { Bitmap.createScaledBitmap(src, w, h, true).getPixels(it, 0, w, 0, 0, w, h) }
+        val scaled = Bitmap.createScaledBitmap(src, w, h, true)
+        val px = IntArray(w * h).also { try { scaled.getPixels(it, 0, w, 0, 0, w, h) } finally { if (scaled !== src) scaled.recycle() } }
         val radius = max(1, amount * 8 / 25)
         repeat(2) { boxPass(px, w, h, radius, true); boxPass(px, w, h, radius, false) }
         return Bitmap.createBitmap(px, w, h, Bitmap.Config.ARGB_8888)
@@ -130,15 +144,26 @@ internal class MacroLook(private val ctx: Context, private val assets: MacroAsse
                 bmp = Bitmap.createBitmap(bmp, (bmp.width - side) / 2, (bmp.height - side) / 2, side, side)
                 if (side > 256) bmp = Bitmap.createScaledBitmap(bmp, 256, 256, true)
             } else if (max(bmp.width, bmp.height) > limit) {
-                val f = limit / max(bmp.width, bmp.height).toFloat(); bmp = Bitmap.createScaledBitmap(bmp, (bmp.width * f).toInt(), (bmp.height * f).toInt(), true)
+                val f = limit / max(bmp.width, bmp.height).toFloat()
+                bmp = Bitmap.createScaledBitmap(bmp, max(1, (bmp.width * f).toInt()), max(1, (bmp.height * f).toInt()), true)
             }
             var quality = 88
-            while (true) {
+            var attempts = 0
+            while (attempts++ < 24) {
                 val out = ByteArrayOutputStream()
                 if (square) bmp.compress(Bitmap.CompressFormat.PNG, 100, out) else bmp.compress(Bitmap.CompressFormat.JPEG, quality, out)
                 if (out.size() <= 900_000) return out.toByteArray()
-                if (quality <= 40) { bmp = Bitmap.createScaledBitmap(bmp, bmp.width * 3 / 4, bmp.height * 3 / 4, true); quality = 80 } else quality -= 12
+                if (square || quality <= 40) {
+                    val nw = max(1, bmp.width * 3 / 4)
+                    val nh = max(1, bmp.height * 3 / 4)
+                    if (nw == bmp.width && nh == bmp.height) break
+                    val next = Bitmap.createScaledBitmap(bmp, nw, nh, true)
+                    if (next !== bmp) bmp.recycle()
+                    bmp = next
+                    quality = 80
+                } else quality -= 12
             }
+            throw IllegalArgumentException("Could not shrink that image below 900 KB")
         }
         fun readFont(ctx: Context, uri: Uri): ByteArray {
             val bytes = ctx.contentResolver.openInputStream(uri)?.use { input ->

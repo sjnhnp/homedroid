@@ -85,7 +85,7 @@ object RoutineText {
         h = Regex("&(#x[0-9a-fA-F]+|#\\d+|[a-zA-Z]+);").replace(h) { m ->
             val e = m.groupValues[1]
             when {
-                e.startsWith("#x") -> e.substring(2).toIntOrNull(16)?.let { String(Character.toChars(it)) } ?: m.value
+                e.startsWith("#x") -> e.substring(2).toIntOrNull(16)?.takeIf { it in 1..0x10FFFF }?.let { String(Character.toChars(it)) } ?: m.value
                 e.startsWith("#") -> e.substring(1).toIntOrNull()?.takeIf { it in 1..0x10FFFF }?.let { String(Character.toChars(it)) } ?: m.value
                 else -> ENTITIES[e] ?: m.value
             }

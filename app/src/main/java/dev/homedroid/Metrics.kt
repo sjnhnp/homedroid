@@ -78,19 +78,24 @@ object Metrics {
         return sum
     }
 
-    /** The hottest CPU sensor, on phones that let apps read them; null otherwise. */
-    private fun cpuTempC(): Double? {
-        val zones = File("/sys/class/thermal").listFiles().orEmpty().filter { it.name.startsWith("thermal_zone") }
-        return ThermalCore.hottest(zones.mapNotNull { z ->
-            try {
-                val type = File(z, "type").readText()
-                if (!ThermalCore.isCpuSensor(type)) return@mapNotNull null
-                type to File(z, "temp").readText()
-            } catch (_: Exception) {
-                null
+    private val cpuZones: List<Pair<String, File>> by lazy {
+        File("/sys/class/thermal").listFiles().orEmpty()
+            .filter { it.name.startsWith("thermal_zone") }
+            .mapNotNull { z ->
+                try {
+                    val type = File(z, "type").readText()
+                    if (!ThermalCore.isCpuSensor(type)) null else type to File(z, "temp")
+                } catch (_: Exception) {
+                    null
+                }
             }
-        })
     }
+
+    /** The hottest CPU sensor, on phones that let apps read them; null otherwise. */
+    private fun cpuTempC(): Double? =
+        ThermalCore.hottest(cpuZones.mapNotNull { (type, tempFile) ->
+            try { type to tempFile.readText() } catch (_: Exception) { null }
+        })
 
     // The thermal status API arrived in Android 10; Android 9 reports "unknown".
     private fun thermalStatus(ctx: Context) = if (Build.VERSION.SDK_INT < 29) "unknown" else when (ctx.getSystemService(PowerManager::class.java).currentThermalStatus) {

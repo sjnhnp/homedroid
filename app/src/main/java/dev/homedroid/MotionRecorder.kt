@@ -23,6 +23,7 @@ class MotionRecorder(
     private var muxer: MediaMuxer? = null
     private var output: File? = null
     private var track = -1
+    private var samplesWritten = 0L
     private var baseUs = 0L
     private var lastMotion = 0L
     private var started = 0L
@@ -39,6 +40,7 @@ class MotionRecorder(
         }
     }
     init {
+        var createdSurface: Surface? = null
         try {
             val format = MediaFormat.createVideoFormat("video/avc", width, height).apply {
                 setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
@@ -48,10 +50,15 @@ class MotionRecorder(
                 setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER, options.fps.toFloat())
             }
             codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-            surface = codec.createInputSurface()
+            createdSurface = codec.createInputSurface()
+            surface = createdSurface
             codec.start()
             handler.post(drain)
-        } catch (e: Exception) { codec.release(); throw e }
+        } catch (e: Exception) {
+            runCatching { createdSurface?.release() }
+            runCatching { codec.release() }
+            throw e
+        }
     }
     fun motion() {
         lastMotion = SystemClock.elapsedRealtime()
@@ -77,20 +84,26 @@ class MotionRecorder(
                         return@repeat
                     }
                     storageError = null
-                    output = File(dir, "${System.currentTimeMillis()}-${UUID.randomUUID()}.mp4.partial")
-                    val writer = MediaMuxer(output!!.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+                    val outFile = File(dir, "${System.currentTimeMillis()}-${UUID.randomUUID()}.mp4.partial")
+                    val writer = MediaMuxer(outFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
                     try { writer.apply {
                         setOrientationHint(rotation)
                         track = addTrack(format!!)
                         start()
-                    } } catch (e: Exception) { writer.release(); throw e }
+                    } } catch (e: Exception) {
+                        runCatching { writer.release() }
+                        outFile.delete()
+                        throw e
+                    }
+                    output = outFile
                     muxer = writer
+                    samplesWritten = 0L
                     baseUs = info.presentationTimeUs
                     started = now
                 }
                 muxer?.let { writer ->
                     if (!store.reserve(info.size.toLong() + 64 * 1024)) {
-                        // Complete the active clip so it can participate in oldest-first eviction.
+                        // Complete the active clip (or discard if no samples written yet) so it can participate in eviction.
                         finish()
                         codec.setParameters(Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0) })
                         return@repeat
@@ -99,6 +112,7 @@ class MotionRecorder(
                     buffer.position(info.offset); buffer.limit(info.offset + info.size)
                     info.presentationTimeUs -= baseUs
                     writer.writeSampleData(track, buffer, info)
+                    samplesWritten++
                 }
             } finally { codec.releaseOutputBuffer(index, false) }
         }
@@ -106,8 +120,14 @@ class MotionRecorder(
     private fun finish() {
         val writer = muxer ?: return
         muxer = null
+        val wrote = samplesWritten
+        samplesWritten = 0L
         var saved = false
-        try { writer.stop(); saved = true } finally {
+        try {
+            if (wrote > 0L) { writer.stop(); saved = true }
+        } catch (_: Exception) {
+            saved = false
+        } finally {
             runCatching { writer.release() }
             val file = output
             output = null

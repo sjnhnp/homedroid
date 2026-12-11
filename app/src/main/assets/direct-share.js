@@ -730,9 +730,15 @@ function directShare() {
       }
     } finally {
       redraw();
-      if (!lobbyStopped && !lobbyDenied) lobbyTimer = setTimeout(refreshLobby, 1600);
+      if (!lobbyStopped && !lobbyDenied && !document.hidden) {
+        lobbyTimer = setTimeout(refreshLobby, session ? 10000 : 1600);
+      }
     }
   }
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) { clearTimeout(lobbyTimer); lobbyTimer = null; }
+    else if (!lobbyStopped && !lobbyDenied) { clearTimeout(lobbyTimer); refreshLobby(); }
+  });
 
   async function pair(host, connection) {
     if (session) return;

@@ -20,6 +20,7 @@ class Microphone(private val dir: File, private val store: CaptureStore) {
         private set
     @Volatile var error: String? = null
         private set
+    private val audioLock = Any()
     private var input: AudioRecord? = null
     private var worker: Thread? = null
 
@@ -50,6 +51,7 @@ class Microphone(private val dir: File, private val store: CaptureStore) {
                 while (running && System.nanoTime() - started < 30L * 60 * 1_000_000_000) {
                     val n = source.read(buffer, 0, buffer.size)
                     if (!running) break
+                    if (n == 0) continue
                     check(n > 0) { "Microphone read failed ($n)" }
                     if (out != null && !store.reserve(n.toLong() + 44)) break
                     out?.write(buffer, 0, n)
@@ -78,8 +80,11 @@ class Microphone(private val dir: File, private val store: CaptureStore) {
             } finally {
                 runCatching { out?.close() }
                 file?.delete()
-                runCatching { source.stop() }
-                source.release()
+                synchronized(audioLock) {
+                    runCatching { source.stop() }
+                    runCatching { source.release() }
+                    if (input === source) input = null
+                }
                 running = false
                 recording = false
             }
@@ -88,7 +93,7 @@ class Microphone(private val dir: File, private val store: CaptureStore) {
 
     fun stop() {
         running = false
-        runCatching { input?.stop() }
+        synchronized(audioLock) { runCatching { input?.stop() } }
         worker?.join(3000)
         if (worker?.isAlive != true) {
             input = null
