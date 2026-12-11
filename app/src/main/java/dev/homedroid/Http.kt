@@ -44,9 +44,11 @@ class Request(
     val body: ByteArray by lazy {
         if (length !in 0..MAX_BODY.toLong()) throw IOException("body too large")
         consume()
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30)
         ByteArray(length.toInt()).also { b ->
             var read = 0
             while (read < b.size) {
+                if (System.nanoTime() > deadline) throw IOException("body timed out")
                 val n = input.read(b, read, b.size - read)
                 if (n < 0) throw IOException("truncated body")
                 read += n
@@ -58,9 +60,11 @@ class Request(
     fun bodyTo(out: OutputStream): Boolean {
         if (length < 0) throw IOException("invalid body length")
         consume()
+        val deadline = System.nanoTime() + TimeUnit.MINUTES.toNanos(30)
         val buf = ByteArray(1 shl 16)
         var left = length
         while (left > 0) {
+            if (System.nanoTime() > deadline) return false
             val n = input.read(buf, 0, minOf(buf.size.toLong(), left).toInt())
             if (n < 0) return false
             out.write(buf, 0, n)
@@ -124,6 +128,7 @@ class Http(
 ) {
     private val pool = ThreadPoolExecutor(threads, threads, 0, TimeUnit.MILLISECONDS, ArrayBlockingQueue(32))
     private val clients = ConcurrentHashMap.newKeySet<Socket>()
+    private val perIp = ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicInteger>()
     private val leases = Executors.newSingleThreadScheduledExecutor()
     private var socket: ServerSocket? = null
 
@@ -144,11 +149,26 @@ class Http(
                 } catch (_: IOException) {
                     break
                 }
+                val ip = client.inetAddress.hostAddress.orEmpty()
+                val counter = perIp.computeIfAbsent(ip) { java.util.concurrent.atomic.AtomicInteger(0) }
+                if (counter.incrementAndGet() > MAX_CONNS_PER_IP) {
+                    if (counter.decrementAndGet() <= 0) perIp.remove(ip, counter)
+                    runCatching { client.close() }
+                    continue
+                }
                 clients.add(client)
                 try {
-                    pool.execute { try { serve(client) } finally { clients.remove(client) } }
+                    pool.execute {
+                        try {
+                            serve(client)
+                        } finally {
+                            clients.remove(client)
+                            if (counter.decrementAndGet() <= 0) perIp.remove(ip, counter)
+                        }
+                    }
                 } catch (_: RejectedExecutionException) {
                     clients.remove(client)
+                    if (counter.decrementAndGet() <= 0) perIp.remove(ip, counter)
                     client.close()
                 }
             }
@@ -191,7 +211,7 @@ class Http(
             if (response.upgrade != null) {
                 val out = client.getOutputStream()
                 val head = StringBuilder("HTTP/1.1 101 Switching Protocols\r\n")
-                for ((k, v) in response.headers) head.append(k).append(": ").append(v).append("\r\n")
+                for ((k, v) in response.headers) appendHeader(head, k, v)
                 out.write(head.append("\r\n").toString().toByteArray())
                 out.flush()
                 client.soTimeout = 0 // a terminal can sit idle for hours
@@ -265,7 +285,7 @@ class Http(
         head.append("Connection: close\r\n")
             .append("X-Content-Type-Options: nosniff\r\n")
         if ("Cache-Control" !in r.headers) head.append("Cache-Control: no-store\r\n")
-        for ((k, v) in r.headers) head.append(k).append(": ").append(v).append("\r\n")
+        for ((k, v) in r.headers) appendHeader(head, k, v)
         head.append("\r\n")
         val buffered = BufferedOutputStream(out, 1 shl 16)
         // Preserve buffering for ordinary downloads and existing dashboard streams.
@@ -306,6 +326,13 @@ class Http(
         } finally { lease?.cancel(false) }
     }
 
+    private fun appendHeader(head: StringBuilder, k: String, v: String) {
+        if (k.any { it == '\r' || it == '\n' || it == ':' || it.code < 32 } || v.any { it == '\r' || it == '\n' || it.code < 32 && it != '\t' }) {
+            throw IOException("invalid response header")
+        }
+        head.append(k).append(": ").append(v).append("\r\n")
+    }
+
     private fun decode(s: String) = URLDecoder.decode(s, "UTF-8")
 
     private fun reason(status: Int) = when (status) {
@@ -331,6 +358,9 @@ class Http(
         else -> if (status >= 500) "Server Error" else "Status"
     }
 
+    companion object {
+        private const val MAX_CONNS_PER_IP = 16
+    }
 }
 
 /** Largest body read into memory; bigger ones must be streamed with [Request.bodyTo]. */

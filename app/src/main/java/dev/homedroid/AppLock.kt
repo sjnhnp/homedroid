@@ -7,6 +7,8 @@ import android.content.Intent
 import android.hardware.biometrics.BiometricManager
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
+import android.provider.Settings
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Base64
@@ -106,8 +108,23 @@ object AppLock {
 
     fun setTimeoutSeconds(ctx: Context, seconds: Int) = prefs(ctx).edit().putInt("timeout", seconds.coerceIn(0, 86400)).apply()
 
-    /** Milliseconds before another PIN may be tried, after too many wrong ones. */
-    fun waitMs(ctx: Context): Long = prefs(ctx).let { AppLockCore.waitMs(it.getInt("failures", 0), it.getLong("last_failure", 0), System.currentTimeMillis()) }
+    private fun bootCount(ctx: Context): Int = try {
+        Settings.Global.getInt(ctx.contentResolver, Settings.Global.BOOT_COUNT, 0)
+    } catch (_: Exception) { 0 }
+
+    /** Milliseconds before another PIN may be tried, after too many wrong ones. Uses monotonic time within a boot. */
+    fun waitMs(ctx: Context): Long {
+        val p = prefs(ctx)
+        val failures = p.getInt("failures", 0)
+        val lockout = AppLockCore.lockoutMs(failures)
+        if (lockout == 0L) return 0L
+        val savedBoot = p.getInt("last_failure_boot", -1)
+        val curBoot = bootCount(ctx)
+        if (savedBoot == curBoot && p.contains("last_failure_mono")) {
+            return AppLockCore.waitMs(failures, p.getLong("last_failure_mono", 0L), SystemClock.elapsedRealtime())
+        }
+        return AppLockCore.waitMs(failures, p.getLong("last_failure", 0L), System.currentTimeMillis())
+    }
 
     /** Checks [pin], counting wrong ones. Returns false while locked out, too. */
     fun tryPin(ctx: Context, pin: String): Boolean = synchronized(this) {
@@ -115,11 +132,16 @@ object AppLock {
         if (waitMs(ctx) > 0) return false
         val stored = p.getString("pin", null) ?: return true
         if (AppLockCore.verify(pin, stored)) {
-            p.edit().putInt("failures", 0).apply()
+            p.edit().putInt("failures", 0).remove("last_failure_mono").remove("last_failure_boot").apply()
             unlocked = true
             return true
         }
-        p.edit().putInt("failures", p.getInt("failures", 0) + 1).putLong("last_failure", System.currentTimeMillis()).commit()
+        p.edit()
+            .putInt("failures", p.getInt("failures", 0) + 1)
+            .putLong("last_failure", System.currentTimeMillis())
+            .putLong("last_failure_mono", SystemClock.elapsedRealtime())
+            .putInt("last_failure_boot", bootCount(ctx))
+            .commit()
         return false
     }
 
@@ -138,7 +160,8 @@ object AppLock {
         watch(activity.application)
         if (!enabled(activity)) return true
         val away = backgroundSince
-        if (unlocked && away > 0 && System.currentTimeMillis() - away >= timeoutSeconds(activity) * 1000L) unlocked = false
+        val elapsed = SystemClock.elapsedRealtime() - away
+        if (unlocked && away > 0 && (elapsed < 0 || elapsed >= timeoutSeconds(activity) * 1000L)) unlocked = false
         backgroundSince = 0
         if (unlocked) return true
         activity.startActivity(Intent(activity, LockActivity::class.java)
@@ -152,11 +175,15 @@ object AppLock {
         watching = true
         started = 1 // the screen calling requireUnlock
         app.registerActivityLifecycleCallbacks(object : Application.ActivityLifecycleCallbacks {
-            override fun onActivityStarted(a: Activity) { synchronized(AppLock) { started++ } }
+            override fun onActivityStarted(a: Activity) {
+                if (a is DockActivity) return
+                synchronized(AppLock) { started++ }
+            }
             override fun onActivityStopped(a: Activity) {
+                if (a is DockActivity) return
                 synchronized(AppLock) {
                     started = maxOf(0, started - 1)
-                    if (started == 0 && !a.isChangingConfigurations) backgroundSince = System.currentTimeMillis()
+                    if (started == 0 && !a.isChangingConfigurations) backgroundSince = SystemClock.elapsedRealtime()
                 }
             }
             override fun onActivityCreated(a: Activity, b: Bundle?) {}

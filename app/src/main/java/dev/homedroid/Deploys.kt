@@ -168,11 +168,15 @@ class Deploys(private val ctx: Context, private val paths: Paths) {
         // Balancing is done by the phone the deployment comes from.
         val balance = if (replica) null else Balance.parse(o.optJSONObject("balanced"))
         if (balance != null) require(balance.port != port && balance.port !in taken) { "balancer port ${balance.port} is already used" }
+        val branch = o.optString("branch").trim().ifEmpty { "main" }
+        require(BRANCH_NAME.matches(branch) && ".." !in branch && !branch.endsWith('/') && !branch.endsWith(".lock")) {
+            "branch name contains invalid characters"
+        }
         return Deploy(
             id = id,
             name = name,
             repo = if (source == "git") repo else "",
-            branch = o.optString("branch").trim().ifEmpty { "main" },
+            branch = branch,
             port = port,
             runtime = runtime,
             build = o.optString("build").trim(),
@@ -250,12 +254,12 @@ class Deploys(private val ctx: Context, private val paths: Paths) {
             |if [ -d "${'$'}dir/.git" ]; then
             |  cd "${'$'}dir"
             |  git remote set-url origin "${'$'}REPO"
-            |  git fetch --depth 1 origin "${'$'}BRANCH"
+            |  git fetch --depth 1 origin -- "${'$'}BRANCH"
             |  git reset --hard FETCH_HEAD
             |  git clean -fdx -e node_modules -e .venv
             |else
             |  rm -rf "${'$'}dir"
-            |  git clone --depth 1 --branch "${'$'}BRANCH" "${'$'}REPO" "${'$'}dir"
+            |  git clone --depth 1 --branch "${'$'}BRANCH" -- "${'$'}REPO" "${'$'}dir"
             |  cd "${'$'}dir"
             |fi
             |echo "commit ${'$'}(git rev-parse --short HEAD): ${'$'}(git log -1 --format=%s)"
@@ -291,7 +295,7 @@ class Deploys(private val ctx: Context, private val paths: Paths) {
     )
 
     /** Shell script that prints the branch's latest commit, for auto-deploy. */
-    fun remoteHeadScript() = """git ls-remote "${'$'}REPO" "refs/heads/${'$'}BRANCH" | cut -f1"""
+    fun remoteHeadScript() = """git ls-remote -- "${'$'}REPO" "refs/heads/${'$'}BRANCH" | cut -f1"""
 
     /** How the supervisor runs [d] once built, or null if it hasn't been built yet. */
     fun spec(d: Deploy, alpine: Alpine): Spec? {
@@ -329,9 +333,9 @@ class Deploys(private val ctx: Context, private val paths: Paths) {
     }
 
     private fun save(list: List<Deploy>) {
-        val tmp = File(file.path + ".tmp")
-        tmp.writeText(JSONArray().apply { list.forEach { put(it.toStored()) } }.toString(2))
-        tmp.renameTo(file)
+        if (!writeDurably(file, JSONArray().apply { list.forEach { put(it.toStored()) } }.toString(2).toByteArray())) {
+            throw java.io.IOException("could not save deployments")
+        }
     }
 
     private fun parse(o: JSONObject) = Deploy(
@@ -360,6 +364,7 @@ class Deploys(private val ctx: Context, private val paths: Paths) {
         private val LOCK = Any()
 
         private val ENV_NAME = Regex("[A-Za-z_][A-Za-z0-9_]*")
+        private val BRANCH_NAME = Regex("[A-Za-z0-9._][A-Za-z0-9._/-]{0,127}")
 
         /** Settings [update] may change. */
         private val EDITABLE = listOf("branch", "build", "start", "runtime", "env", "autoDeploy", "replicated", "balanced", "pipeline")

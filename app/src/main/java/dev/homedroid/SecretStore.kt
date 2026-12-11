@@ -96,7 +96,10 @@ class SecretStore(private val prefs: SharedPreferences, private val sealer: Secr
     fun put(name: String, value: String) = synchronized(LOCK) {
         val sealed = seal(value)
         if (sealed != null) prefs.edit().putString("$name.enc", sealed).remove(name).apply()
-        else prefs.edit().putString(name, value).remove("$name.enc").apply()
+        else if (prefs.contains("$name.enc")) {
+            // Never silently downgrade a previously Keystore-protected secret to plaintext on a transient error.
+            throw IllegalStateException("Keystore unavailable; refusing to downgrade $name to plaintext")
+        } else prefs.edit().putString(name, value).remove("$name.enc").apply()
     }
 
     fun remove(name: String) = synchronized(LOCK) { prefs.edit().remove(name).remove("$name.enc").apply() }

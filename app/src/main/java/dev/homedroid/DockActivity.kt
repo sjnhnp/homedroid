@@ -73,10 +73,16 @@ class DockActivity : Activity(), DockScreen.Host {
         enter(intent)
     }
 
+    private var launchedForCharger = false
+    private var openSettingsOnResume = false
+
     /** How the dock was opened: by plugging in (over the lock screen, closes when unplugged) or from settings. */
     private fun enter(intent: Intent) {
         DockLauncher.cancelNotification(this)
-        val charger = intent.getBooleanExtra(EXTRA_CHARGER, false)
+        val fromExportedAlias = intent.component?.className?.endsWith(".DockSettings") == true
+        // Never honor EXTRA_CHARGER (lock-screen wake/overlay) when launched through the exported alias.
+        val charger = !fromExportedAlias && intent.getBooleanExtra(EXTRA_CHARGER, false)
+        launchedForCharger = charger
         if (Build.VERSION.SDK_INT >= 27) {
             setShowWhenLocked(charger)
             setTurnScreenOn(charger)
@@ -95,14 +101,19 @@ class DockActivity : Activity(), DockScreen.Host {
             unplugged = null
         }
         // Opened from the screen-saver settings' gear (see the DockSettings alias in the manifest).
-        if (intent.component?.className?.endsWith(".DockSettings") == true) screen.root.post { screen.openSettings() }
+        openSettingsOnResume = fromExportedAlias
     }
 
     override fun onResume() {
         super.onResume()
+        if (!launchedForCharger && !AppLock.requireUnlock(this)) return
         visible = true
         hideSystemBars()
         screen.start()
+        if (openSettingsOnResume) {
+            openSettingsOnResume = false
+            screen.root.post { screen.openSettings() }
+        }
     }
 
     override fun onPause() {

@@ -8,8 +8,10 @@ import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
 import android.webkit.CookieManager
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import org.json.JSONObject
@@ -121,26 +123,28 @@ class Solver(private val ctx: Context, private val cfg: Config) {
     private fun solve(job: SolverCore.Job, start: Long): Answer {
         val latch = CountDownLatch(1)
         val box = arrayOfNulls<Answer>(1)
+        val cleanup = arrayOfNulls<Runnable>(1)
         main.post {
             try {
-                drive(job, start) { box[0] = it; latch.countDown() }
+                cleanup[0] = drive(job, start) { box[0] = it; latch.countDown() }
             } catch (e: Throwable) {
                 box[0] = fail("The solver failed: ${e.message ?: e.javaClass.simpleName}", start)
                 latch.countDown()
             }
         }
         val answered = latch.await(job.timeoutMs + 20_000, TimeUnit.MILLISECONDS)
+        if (!answered) main.post { cleanup[0]?.run() }
         return box[0] ?: fail(if (answered) "No answer" else "Timed out", start)
     }
 
     /** Loads the page in a WebView and waits, on the main thread, until Cloudflare's check is passed or time runs out. */
     @SuppressLint("SetJavaScriptEnabled")
-    private fun drive(job: SolverCore.Job, start: Long, done: (Answer) -> Unit) {
+    private fun drive(job: SolverCore.Job, start: Long, done: (Answer) -> Unit): Runnable {
         val web = try {
             WebView(ctx.applicationContext)
         } catch (e: Throwable) {
             done(fail("This phone's WebView can't start: ${e.message ?: e.javaClass.simpleName}", start))
-            return
+            return Runnable {}
         }
         val token = Any()
         var finished = false
@@ -179,8 +183,21 @@ class Solver(private val ctx: Context, private val cfg: Config) {
         for (c in SolverCore.parseCookies(cm.getCookie(job.url), host)) cm.setCookie(job.url, "${c.name}=; Max-Age=0; Path=/")
 
         web.webViewClient = object : WebViewClient() {
-            // Redirects may only lead to public web addresses.
-            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest) = SolverCore.checkUrl(request.url.toString()) != null
+            // Redirects and subresources may only lead to public web addresses (with DNS check).
+            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest) =
+                SolverCore.checkUrl(request.url.toString()) != null
+            override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
+                val url = request.url.toString()
+                val h = request.url.host.orEmpty()
+                if (SolverCore.checkUrl(url) != null || (h.isNotEmpty() && resolvesToPrivate(h))) {
+                    return WebResourceResponse("text/plain", "utf-8", 403, "Forbidden", emptyMap(), java.io.ByteArrayInputStream(ByteArray(0)))
+                }
+                return null
+            }
+            override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
+                finish(fail("WebView renderer crashed", start))
+                return true
+            }
             override fun onPageStarted(view: WebView, url: String?, favicon: android.graphics.Bitmap?) { loaded = false }
             override fun onPageFinished(view: WebView, url: String?) { loaded = true }
             override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
@@ -223,8 +240,11 @@ class Solver(private val ctx: Context, private val cfg: Config) {
             }
         }
 
+        val hardDeadline = Runnable { finish(fail(loadError ?: "Timed out waiting for Cloudflare's check to pass", start)) }
         if (job.method == "POST") web.postUrl(job.url, (job.postData ?: "").toByteArray()) else web.loadUrl(job.url)
         postLater(main, poll, token, POLL_MS)
+        postLater(main, hardDeadline, token, job.timeoutMs.toLong())
+        return hardDeadline
     }
 
     /** What the page is now; a page that hasn't finished loading counts as still being a check. */

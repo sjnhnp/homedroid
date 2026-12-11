@@ -114,7 +114,7 @@ object McpCore {
                     if (v !is String) return "$key must be a string"
                     if (p.has("maxLength") && v.length > p.getInt("maxLength")) return "$key is too long"
                     if (p.has("minLength") && v.length < p.getInt("minLength")) return "$key is too short"
-                    if (p.has("pattern") && !Regex(p.getString("pattern")).containsMatchIn(v)) return "$key has an invalid format"
+                    if (p.has("pattern") && (v.any { it == '\r' || it == '\n' } || !Regex(p.getString("pattern")).matches(v))) return "$key has an invalid format"
                 }
                 "integer", "number" -> {
                     val n = (v as? Number)?.toDouble() ?: return "$key must be a number"

@@ -97,9 +97,11 @@ class Cluster(context: Context, private val route: (Request, Peer) -> Response) 
                 Response.ok()
             }
             r.path.startsWith("/api/") -> {
-                // Pairing and forwarding stay with the phone they happen on.
-                val first = r.path.removePrefix("/api/").substringBefore('/')
+                // Pairing, forwarding, and internal peer-only endpoints stay off browser-forwarded calls.
+                val rest = r.path.removePrefix("/api/").split('/')
+                val first = rest.firstOrNull().orEmpty()
                 if (first in setOf("nodes", "cluster", "login", "logout")) Response.error(403, "Not available between phones")
+                else if (r.headers[FORWARDED_HEADER] == "1" && isPeerOnlyApi(rest)) Response.error(403, "Not available via forwarded browser request")
                 else route(r, peer)
             }
             else -> Response.error(404, "no such endpoint")
@@ -288,10 +290,21 @@ class Cluster(context: Context, private val route: (Request, Peer) -> Response) 
 
     fun onDiscovered(id: String, address: String, port: Int) {
         val p = state.peer(id) ?: return
-        if (p.address != address || p.port != port) {
-            p.port = port
-            state.seen(p, address)
-        }
+        if (port !in 1..65535 || !Peer.validHost(address) || Peer.isLocal(address)) return
+        if (p.address == address && p.port == port) return
+        // Verify the advertised endpoint matches the peer's pinned mTLS certificate before updating.
+        Thread({
+            try {
+                PeerHttp.request(identity, address, port, p.fingerprint, "GET", "/cluster/hello", timeoutMs = 2500, readTimeoutMs = 2500).use { res ->
+                    if (res.status == 200 && res.fingerprint == p.fingerprint) {
+                        val cur = state.peer(id) ?: return@use
+                        cur.port = port
+                        state.seen(cur, address)
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }, "cluster-mdns-verify").apply { isDaemon = true; start() }
     }
 
     // --- forwarding -----------------------------------------------------------------------
@@ -301,11 +314,12 @@ class Cluster(context: Context, private val route: (Request, Peer) -> Response) 
      * downloads with ranges, uploads, live frames and the terminal work like on this phone.
      */
     fun proxy(r: Request, id: String, rest: List<String>, authorized: () -> Boolean): Response {
+        if (isPeerOnlyApi(rest)) return Response.error(403, "Only phones transferring data directly can use this endpoint")
         val p = state.peer(id) ?: return Response.error(404, "That phone isn't in the cluster")
         if (p.address.isEmpty()) { discovery.discover(); return Response.error(502, "${p.name}'s address isn't known yet") }
         val query = r.query.entries.joinToString("&") { "${enc(it.key)}=${enc(it.value)}" }
         val path = "/api/" + rest.joinToString("/", transform = ::enc) + if (query.isEmpty()) "" else "?$query"
-        val headers = FORWARD.mapNotNull { h -> r.headers[h]?.let { h to it } }.toMap()
+        val headers = FORWARD.mapNotNull { h -> r.headers[h]?.let { h to it } }.toMap() + (FORWARDED_HEADER to "1")
         val ws = r.headers["upgrade"]?.lowercase() == "websocket"
         val res = try {
             PeerHttp.request(identity, p.address, p.port, p.fingerprint, r.method, path, headers,
@@ -356,19 +370,26 @@ class Cluster(context: Context, private val route: (Request, Peer) -> Response) 
             Intent(ctx, ClusterReceiver::class.java).setAction(what).putExtra("id", peer.id),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
-        val n = Notification.Builder(ctx, CHANNEL)
+        val openApp = PendingIntent.getActivity(
+            ctx, (peer.id + "open").hashCode(),
+            Intent(ctx, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val b = Notification.Builder(ctx, CHANNEL)
             .setSmallIcon(R.drawable.ic_stat)
             .setContentTitle("Add ${peer.name} to your cluster?")
             .setStyle(Notification.BigTextStyle().bigText(
                 "${peer.name} (${peer.address}) wants to join. Approve only if the other dashboard shows code $code. " +
                     "A cluster member can fully control this phone."))
             .setContentText("Code $code · approve only if it matches")
+            .setContentIntent(openApp)
             .setTimeoutAfter(ClusterState.PAIR_TIMEOUT)
             .setAutoCancel(true)
-            .addAction(Notification.Action.Builder(null, "Approve", action(ClusterReceiver.APPROVE)).build())
-            .addAction(Notification.Action.Builder(null, "Reject", action(ClusterReceiver.REJECT)).build())
-            .build()
-        nm.notify(notificationId(peer.id), n)
+        if (!AppLock.enabled(ctx)) {
+            b.addAction(Notification.Action.Builder(null, "Approve", action(ClusterReceiver.APPROVE)).build())
+        }
+        b.addAction(Notification.Action.Builder(null, "Reject", action(ClusterReceiver.REJECT)).build())
+        nm.notify(notificationId(peer.id), b.build())
     }
 
     private fun cancelNotification(id: String) = ctx.getSystemService(NotificationManager::class.java).cancel(notificationId(id))
@@ -382,6 +403,14 @@ class Cluster(context: Context, private val route: (Request, Peer) -> Response) 
         @android.annotation.SuppressLint("StaticFieldLeak")
         @Volatile var instance: Cluster? = null
             private set
+
+        private const val FORWARDED_HEADER = "x-homedroid-forwarded"
+
+        /** Internal peer-to-peer endpoints that must never be reachable through browser `/api/nodes/<id>/...` forwarding. */
+        internal fun isPeerOnlyApi(rest: List<String>): Boolean =
+            (rest.size == 3 && rest[0] == "deploys" && rest[2] in setOf("config", "replica")) ||
+                (rest.size == 3 && rest[0] == "modules" && rest[2] == "export") ||
+                (rest.size == 3 && rest[0] == "files" && rest[2] == "pack")
 
         private val FORWARD = listOf("content-type", "range", "upgrade", "connection", "sec-websocket-key", "sec-websocket-version")
         private val RETURN = listOf("content-range", "accept-ranges", "content-disposition", "content-security-policy", "cache-control",

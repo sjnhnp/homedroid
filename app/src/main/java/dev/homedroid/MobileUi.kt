@@ -1197,12 +1197,15 @@ open class MobileActivity : Activity() {
         language = cfg.language
         setTheme(if (MobileUi.dark(this)) R.style.AppThemeDark else R.style.AppTheme)
         super.onCreate(savedInstanceState)
+        if (AppLock.enabled(this)) window.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
         design = MobileUi(this)
         design.applyWindow()
     }
 
     override fun onResume() {
         super.onResume()
+        if (AppLock.enabled(this)) window.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+        else window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
         if (!AppLock.requireUnlock(this)) return
         val cfg = Config(this)
         if (appearance != cfg.appearance || dynamic != cfg.dynamicColor || language != cfg.language) { recreate(); return }

@@ -73,6 +73,7 @@ class Dashboard(private val ctx: Context) {
         network.stop()
         databases.close()
         domains.stop()
+        mail.stop()
         cluster.stop()
         DesktopLink.closeIfInitialized()
         http.stop()
@@ -223,7 +224,11 @@ class Dashboard(private val ctx: Context) {
         return when {
             r.method == "POST" && seg == listOf("logout") -> {
                 auth.logout(r.cookie(COOKIE))
-                Response.json(JSONObject().put("ok", true), headers = mapOf("Set-Cookie" to "$COOKIE=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict"))
+                Response.json(
+                    JSONObject().put("ok", true),
+                    headers = mapOf("Set-Cookie" to "$COOKIE=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict" +
+                        if (AuthSecurity.secureCookie(r.headers)) "; Secure" else ""),
+                )
             }
             seg.firstOrNull() == "camera" -> cameraRoute(r, seg.drop(1))
             seg.firstOrNull() == "ai" && seg.getOrNull(1) in setOf("routines", "briefs", "speak") -> routines.handle(r, seg.drop(1))
@@ -285,8 +290,8 @@ class Dashboard(private val ctx: Context) {
             seg.firstOrNull() == "docs" -> databases.handleDocs(r, seg.drop(1).filter { it.isNotEmpty() })
             seg[0] == "files" -> files.handle(r, seg.drop(1).filter { it.isNotEmpty() })
             r.method == "GET" && seg == listOf("terminal") ->
-                if (peer != null) Terminal.open(r, ServerService.running, fromPeer = true) { cluster.state.byFingerprint(r.peer) != null }
-                else Terminal.open(r, ServerService.running) { sessionValid(r) }
+                if (peer != null) Terminal.open(r, ServerService.running, fromPeer = true, socketPath = paths.terminalSocket.path) { cluster.state.byFingerprint(r.peer) != null }
+                else Terminal.open(r, ServerService.running, socketPath = paths.terminalSocket.path) { sessionValid(r) }
             seg[0] == "ssh" -> ssh.handle(r, seg.drop(1))
             seg[0] == "tailscale" -> tailscaleRoute(r, seg.drop(1))
             r.method == "GET" && seg == listOf("update") -> Response.json(Updater.json(ctx, r.query["refresh"] == "1"))
@@ -302,6 +307,7 @@ class Dashboard(private val ctx: Context) {
     // --- auth ---------------------------------------------------------------------------
 
     private fun login(r: Request): Response = synchronized(auth) {
+        if (r.length > 16 * 1024) return Response.error(413, "request too large")
         val password = r.json().optString("password")
         val result = auth.password(r.client) { passwordMatches(password) }
         if (result.accepted) newSession(r) else authError(result)
@@ -1140,13 +1146,15 @@ class Dashboard(private val ctx: Context) {
 
     companion object {
         @Volatile private var phoneInstance: Dashboard? = null
+        @Volatile private var phoneSessionToken: String? = null
 
-        /** Issue a normal session only after our own HTTP listener has started. */
+        /** Issue or reuse a single phone WebView session so rotations don't evict desktop sessions. */
         fun sessionForPhone(): String? {
             val live = phoneInstance ?: return null
             return synchronized(live.auth) {
                 if (phoneInstance !== live) null else {
-                    val token = live.auth.newSession()
+                    val token = phoneSessionToken?.takeIf { live.auth.session(it) }
+                        ?: live.auth.newSession().also { phoneSessionToken = it }
                     "$COOKIE=$token; Max-Age=${AuthSecurity.SESSION_MS / 1000}; Path=/; HttpOnly; SameSite=Strict"
                 }
             }

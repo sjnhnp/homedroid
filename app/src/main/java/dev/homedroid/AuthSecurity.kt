@@ -19,30 +19,41 @@ class AuthSecurity(
     @Synchronized fun password(peer: String, verify: () -> Boolean): Result {
         val now = clock()
         prune(now)
-        val local = peers.optJSONObject(peer) ?: JSONObject().put("count", 0).put("until", now + COOLDOWN)
+        val peerKey = normalizePeer(peer)
+        val isPanel = peerKey == "panel"
+        val local = peers.optJSONObject(peerKey) ?: JSONObject().put("count", 0).put("until", now + COOLDOWN)
         val global = state.optJSONObject("global") ?: JSONObject().put("count", 0).put("until", now + COOLDOWN)
         val until = maxOf(if (local.optInt("count") >= PEER_LIMIT) local.optLong("until") else 0,
-            if (global.optInt("count") >= ACCOUNT_LIMIT) global.optLong("until") else 0)
+            if (!isPanel && global.optInt("count") >= ACCOUNT_LIMIT) global.optLong("until") else 0)
         if (until > now) return Result(false, (until - now + 999) / 1000)
         if (verify()) {
-            if (peers.has(peer)) { peers.remove(peer); persist(state.toString()) }
+            if (peers.has(peerKey)) { peers.remove(peerKey); persist(state.toString()) }
             return Result(true)
         }
         local.put("count", local.optInt("count") + 1)
-        global.put("count", global.optInt("count") + 1)
+        if (!isPanel) global.put("count", global.optInt("count") + 1)
         if (local.getInt("count") == PEER_LIMIT) local.put("until", now + COOLDOWN)
-        if (global.getInt("count") == ACCOUNT_LIMIT) global.put("until", now + COOLDOWN)
-        peers.put(peer, local)
-        state.put("global", global)
+        if (!isPanel && global.getInt("count") == ACCOUNT_LIMIT) global.put("until", now + COOLDOWN)
+        peers.put(peerKey, local)
+        if (!isPanel) state.put("global", global)
         persist(state.toString())
-        return Result(false, if (local.getInt("count") >= PEER_LIMIT || global.getInt("count") >= ACCOUNT_LIMIT) COOLDOWN / 1000 else 0)
+        val locked = local.getInt("count") >= PEER_LIMIT || (!isPanel && global.getInt("count") >= ACCOUNT_LIMIT)
+        return Result(false, if (locked) COOLDOWN / 1000 else 0)
+    }
+
+    private fun normalizePeer(peer: String): String {
+        val ip = FirewallCore.parseIp(peer) ?: return peer
+        return if (ip.size == 16) FirewallCore.format(ByteArray(16) { i -> if (i < 8) ip[i] else 0 }) + "/64"
+        else FirewallCore.format(ip)
     }
 
     @Synchronized fun session(token: String?): Boolean {
         if (token == null || !Regex("[0-9a-f]{64}").matches(token)) return false
         val key = hash(token)
         val expires = sessions.optLong(key)
-        if (expires > clock() && expires <= clock() + SESSION_MS) return true
+        val now = clock()
+        // Tolerate minor backward NTP clock adjustments without invalidating a fresh session.
+        if (expires > now && expires <= now + SESSION_MS + CLOCK_SKEW_MS) return true
         if (sessions.has(key)) { sessions.remove(key); persist(state.toString()) }
         return false
     }
@@ -50,7 +61,7 @@ class AuthSecurity(
     @Synchronized fun newSession(): String {
         prune(clock())
         while (sessions.length() >= 20) sessions.remove(sessions.keys().asSequence().minBy { sessions.getLong(it) })
-        val token = ByteArray(32).also(SecureRandom()::nextBytes).joinToString("") { "%02x".format(it) }
+        val token = ByteArray(32).also(random::nextBytes).joinToString("") { "%02x".format(it) }
         sessions.put(hash(token), clock() + SESSION_MS)
         persist(state.toString())
         return token
@@ -70,6 +81,8 @@ class AuthSecurity(
         const val ACCOUNT_LIMIT = 50
         const val COOLDOWN = 15 * 60_000L
         const val SESSION_MS = 24 * 3600_000L
+        private const val CLOCK_SKEW_MS = 5 * 60_000L
+        private val random = SecureRandom()
         private fun hash(s: String) = MessageDigest.getInstance("SHA-256").digest(s.toByteArray()).joinToString("") { "%02x".format(it) }
 
         fun bearer(headers: Map<String, String>): String? {

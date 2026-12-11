@@ -73,6 +73,7 @@ object DiagnosticsCore {
         Regex("""\bgithub_pat_[A-Za-z0-9_]{20,}"""),
         Regex("""\bsk-[A-Za-z0-9_-]{20,}"""),
         Regex("""\bAKIA[0-9A-Z]{16}\b"""),
+        Regex("""\b(?:hdm|hd|whsec)_[A-Za-z0-9_-]{16,}"""),
     )
 
     // Lines our own launchers print for the module cards.

@@ -35,7 +35,7 @@ object DomainsCore {
     const val MAX_ROUTES = 32
     const val MAX_HEADERS = 32
     private val LABEL = Regex("[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?")
-    private val HEADER_NAME = Regex("-?[A-Za-z0-9!#$%&'*+.^_`|~-]{1,100}")
+    private val HEADER_NAME = Regex("-?[A-Za-z0-9-]{1,100}")
     private val SEGMENT = Regex("[A-Za-z0-9._~@+-]+")
 
     /** A plain hostname with at least one dot, lowercased; no wildcards (they can't be verified). */
@@ -94,7 +94,7 @@ object DomainsCore {
         for (name in h.keys()) {
             val value = h.optString(name)
             if (!HEADER_NAME.matches(name)) return fail("\"${name.take(40)}\" isn't a valid header name")
-            if (value.length > 1000 || value.any { it.isISOControl() || it == '\\' || it == '"' }) return fail("The value of $name can't contain quotes, backslashes or line breaks")
+            if (value.length > 1000 || value.any { it.isISOControl() || it == '\\' || it == '"' || it == '`' || it == '{' || it == '}' }) return fail("The value of $name can't contain quotes, backticks, braces, backslashes or line breaks")
             headers.put(name, value)
         }
         val routes = JSONArray()
@@ -389,12 +389,21 @@ class Domains(
         for (scheme in listOf("https", "http")) {
             try {
                 val conn = (URL("$scheme://$host${DomainsCore.VERIFY_PATH}$token").openConnection() as HttpURLConnection).apply {
-                    connectTimeout = 8_000; readTimeout = 8_000; instanceFollowRedirects = true
+                    connectTimeout = 8_000; readTimeout = 8_000; instanceFollowRedirects = false
                     setRequestProperty("User-Agent", "Homedroid")
                 }
                 try {
                     val code = conn.responseCode
-                    val body = if (code == 200) conn.inputStream.use { String(it.readBytes().take(256).toByteArray()) }.trim() else ""
+                    val body = if (code == 200) conn.inputStream.use { input ->
+                        val buf = ByteArray(256)
+                        var n = 0
+                        while (n < buf.size) {
+                            val r = input.read(buf, n, buf.size - n)
+                            if (r < 0) break
+                            n += r
+                        }
+                        String(buf, 0, n, Charsets.UTF_8)
+                    }.trim() else ""
                     if (body == token) { error = ""; break }
                     error = if (code == 200) "$scheme://$host answered, but not with this phone's token" else "$scheme://$host answered $code"
                 } finally { conn.disconnect() }

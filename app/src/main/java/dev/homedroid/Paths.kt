@@ -24,6 +24,8 @@ class Paths(ctx: Context) {
     val caddyfile = File(etc, "Caddyfile")
     /** Caddy's admin API socket (private to the app uid); the path must stay under 108 bytes. */
     val caddyAdminSocket = File(root, "run/caddy-admin.sock")
+    /** Web terminal relay socket between Dashboard and sshd (private to the app uid). */
+    val terminalSocket = File(root, "run/terminal.sock")
     /** Caddy snippets Homedroid manages, imported at the end of [caddyfile]. */
     val caddyDir = File(etc, "Caddyfile.d")
     val hostKey = File(etc, "ssh_host_ed25519_key")
@@ -52,10 +54,10 @@ class Paths(ctx: Context) {
             } catch (_: ErrnoException) {
             }
         }
-        if (!caddyfile.exists()) caddyfile.writeText(CaddyConfigCore.default(caddyAdminSocket.path))
-        else CaddyConfigCore.migrate(caddyfile.readText(), caddyAdminSocket.path)?.let { caddyfile.writeText(it) }
-        File(www, "index.html").let { if (!it.exists()) it.writeText(DEFAULT_INDEX) }
-        if (!authorizedKeys.exists()) authorizedKeys.writeText("")
+        if (!caddyfile.exists()) writeDurably(caddyfile, CaddyConfigCore.default(caddyAdminSocket.path).toByteArray())
+        else CaddyConfigCore.migrate(caddyfile.readText(), caddyAdminSocket.path)?.let { writeDurably(caddyfile, it.toByteArray()) }
+        File(www, "index.html").let { if (!it.exists()) writeDurably(it, DEFAULT_INDEX.toByteArray()) }
+        if (!authorizedKeys.exists()) writeDurably(authorizedKeys, ByteArray(0))
     }
 
     /**
@@ -63,24 +65,25 @@ class Paths(ctx: Context) {
      * a shell inside Alpine, keeps a history of typed commands (unless [history] is off: logs
      * kept in memory only), then sources the user's own ~/.mkshrc.
      */
-    fun writeShellRc(alpineShell: String?, alpineRun: String?, history: Boolean = !LogStore.memoryOnly) {
+    fun writeShellRc(alpineShell: String?, alpineRun: String?, history: Boolean = !LogStore.memoryOnly) = synchronized(RC_LOCK) {
         val missing = "echo \"Alpine is not installed yet: install an app from the Apps screen.\""
         trimHistory()
-        shellRc.writeText(
-            "alias alpine='${alpineShell ?: missing}'\n" +
+        val tsSock = Alpine.shellQuote(File(root, "tailscale/tailscaled.sock").path)
+        val content =
+            "alias alpine='${(alpineShell ?: missing).replace("'", "'\\''")}'\n" +
                 // A function rather than an alias, so `ssh phone torrent …` works too.
-                "alias tailscale='tailscale --socket=${File(root, "tailscale/tailscaled.sock").path}'\n" +
+                "alias tailscale='tailscale --socket=${tsSock.replace("'", "'\\''")}'\n" +
                 "torrent() { ${alpineRun?.let { "$it /usr/local/bin/torrent \"\$@\"" } ?: missing}; }\n" +
                 (if (history) HISTORY_HOOK else "") +
                 "[ -f \"\$HOME/.mkshrc\" ] && . \"\$HOME/.mkshrc\"\n"
-        )
+        writeDurably(shellRc, content.toByteArray())
     }
 
     /** Keeps the shell history file short; it only ever grows otherwise. */
     private fun trimHistory() {
         if (shellHistory.length() < 256 * 1024) return
         val lines = shellHistory.readLines()
-        shellHistory.writeText(lines.takeLast(1000).joinToString("\n", postfix = "\n"))
+        writeDurably(shellHistory, lines.takeLast(1000).joinToString("\n", postfix = "\n").toByteArray())
     }
 
     /** Environment shared by every daemon (on top of the app's own). */
@@ -96,6 +99,7 @@ class Paths(ctx: Context) {
     )
 
     companion object {
+        private val RC_LOCK = Any()
         /**
          * Android's mksh has no history file, so the prompt records the last command: ${|…;}
          * runs in the shell itself, so remembering the previous entry costs no process.

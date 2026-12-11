@@ -254,6 +254,7 @@ object RepeaterCore {
                 else -> return null
             }
             val port = (u(data[p]) shl 8) or u(data[p + 1])
+            if (port == 0) return null
             p += 2
             return Udp(frag, host, port, data.copyOfRange(p, length))
         }

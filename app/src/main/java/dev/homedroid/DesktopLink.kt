@@ -47,7 +47,9 @@ class DesktopLink private constructor(private val ctx: Context) {
                     c.optString("version"), c.getString("tokenHash"), c.optLong("lastSeen"))
             }
         }
-        timer.scheduleWithFixedDelay({ acknowledgements.expire() }, 250, 250, TimeUnit.MILLISECONDS)
+    }
+    private fun scheduleExpire() {
+        timer.schedule({ acknowledgements.expire() }, 5000, TimeUnit.MILLISECONDS)
     }
     @Synchronized fun issueCode(): JSONObject = pairing.issue()
     @Synchronized private fun save() {
@@ -63,13 +65,13 @@ class DesktopLink private constructor(private val ctx: Context) {
     @Synchronized fun remove(id: String): Boolean {
         val c = computers.remove(id) ?: return false
         try { save() } catch (e: Exception) { computers[id] = c; throw e }
-        streams[id]?.active = false
+        streams[id]?.let { it.active = false; it.queue.offer(JSONObject().put("type", "close")) }
         acknowledgements.disconnect(id)
         DesktopWebcamService.instance?.revoke(id)
         return true
     }
     @Synchronized fun closeStreams() {
-        streams.forEach { (id, stream) -> stream.active = false; acknowledgements.disconnect(id) }
+        streams.forEach { (id, stream) -> stream.active = false; stream.queue.offer(JSONObject().put("type", "close")); acknowledgements.disconnect(id) }
         DesktopWebcamService.instance?.stopStream()
     }
     @Synchronized private fun authenticate(r: Request): String? {
@@ -84,6 +86,13 @@ class DesktopLink private constructor(private val ctx: Context) {
     fun handle(r: Request): Response {
         if (r.path == "/desktop/v1/pair") {
             if (r.method != "POST") return Response.error(405, "Use POST")
+            if (r.headers["origin"] != null || r.headers["sec-fetch-site"] == "cross-site") {
+                return Response.error(403, "Cross-origin pairing is not allowed")
+            }
+            if (r.headers["content-type"]?.substringBefore(';')?.trim()?.equals("application/json", ignoreCase = true) != true) {
+                return Response.error(400, "Use application/json")
+            }
+            if (r.length > 16 * 1024) return Response.error(413, "Pairing request too large")
             val body = r.json()
             val name = body.getString("name"); val os = body.getString("os"); val version = body.getString("version")
             require(name.isNotBlank() && name.length <= 80 && os in setOf("windows", "linux", "macos") && version.length <= 40)
@@ -119,7 +128,7 @@ class DesktopLink private constructor(private val ctx: Context) {
         // A restarted computer may leave a half-open stream behind (a firewall in stealth mode
         // drops the reset, so it lingers for minutes). The token proves it is the same
         // computer, so the newer stream wins; the old loop ends at its next poll.
-        streams[id]?.active = false
+        streams[id]?.let { it.active = false; it.queue.offer(JSONObject().put("type", "close")) }
         val stream = Stream(); streams[id] = stream
         fun valid() = stream.active && paired(id)
         return Response(200, byteArrayOf(), "application/x-ndjson", chunked = true, streamAuthorized = ::valid,
@@ -148,6 +157,7 @@ class DesktopLink private constructor(private val ctx: Context) {
         val futures = ids.map { computer ->
             val stream = streams.getValue(computer); val id = "a-${UUID.randomUUID()}"
             val future = acknowledgements.add(id, computer)
+            scheduleExpire()
             val wire = JSONObject(action.toString()).apply { remove("computer") }
             if (!stream.queue.offer(JSONObject().put("type", "action").put("id", id).put("action", wire)))
                 acknowledgements.ack(id, computer, "Computer action queue is full")

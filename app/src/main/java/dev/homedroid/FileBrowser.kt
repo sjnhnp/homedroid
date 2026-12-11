@@ -237,15 +237,17 @@ class FileBrowser(private val ctx: Context, private val paths: Paths) {
         zip.finish()
     }
 
-    /** Streams the body into [f] through a temporary file, so a broken upload leaves nothing. */
+    /** Streams the body into [f] through a unique temporary file, refusing symlinks. */
     private fun upload(r: Request, root: FileRoot, f: File): Response {
         if (f == root.dir.canonicalFile || f.isDirectory) return Response.error(409, "${f.name} is a folder")
+        if (Files.isSymbolicLink(f.toPath())) return Response.error(403, "refusing to overwrite a link")
         if (f.exists() && r.query["overwrite"] != "1") return Response.error(409, "${f.name} already exists")
         val parent = f.parentFile!!.also { it.mkdirs() }
-        if (r.length > parent.usableSpace) return Response.error(507, "not enough space for ${f.name}")
-        val part = File(parent, ".${f.name}.upload")
+        val reserve = 64L shl 20
+        if (r.length > (parent.usableSpace - reserve).coerceAtLeast(0)) return Response.error(507, "not enough space for ${f.name}")
+        val part = Files.createTempFile(parent.toPath(), ".hd-upload-", ".tmp").toFile()
         val complete = try {
-            part.outputStream().use(r::bodyTo)
+            Files.newOutputStream(part.toPath(), java.nio.file.StandardOpenOption.WRITE, java.nio.file.StandardOpenOption.TRUNCATE_EXISTING).use(r::bodyTo)
         } catch (e: IOException) {
             part.delete()
             throw e
@@ -253,6 +255,10 @@ class FileBrowser(private val ctx: Context, private val paths: Paths) {
         if (!complete) {
             part.delete()
             return Response.error(400, "upload of ${f.name} was cut off")
+        }
+        if (Files.isSymbolicLink(f.toPath())) {
+            part.delete()
+            return Response.error(403, "refusing to overwrite a link")
         }
         if (!part.renameTo(f)) {
             part.delete()

@@ -98,22 +98,32 @@ class Mcp(
 
     /** The legacy SSE stream: an "endpoint" event, then answers as "message" events, with keep-alives. */
     private fun openStream(token: String): Response {
-        if (sessions.size >= MAX_STREAMS) return Response.error(429, "Too many open MCP streams")
-        val id = ByteArray(16).also(rnd::nextBytes).joinToString("") { "%02x".format(it) }
-        val session = Session(token)
-        sessions[id] = session
-        return Response(200, ByteArray(0), "text/event-stream", mapOf("Cache-Control" to "no-cache", "X-Accel-Buffering" to "no"), stream = { out ->
-            try {
+        val id: String
+        val session: Session
+        synchronized(sessions) {
+            if (sessions.size >= MAX_STREAMS) return Response.error(429, "Too many open MCP streams")
+            id = ByteArray(16).also(rnd::nextBytes).joinToString("") { "%02x".format(it) }
+            session = Session(token)
+            sessions[id] = session
+        }
+        fun valid() = cfg.mcpEnabled && McpCore.tokenMatches(session.token, cfg.mcpToken) && sessions[id] === session
+        return Response(
+            200, ByteArray(0), "text/event-stream",
+            mapOf("Cache-Control" to "no-cache", "X-Accel-Buffering" to "no"),
+            stream = { out ->
                 out.write("event: endpoint\ndata: /mcp/messages?sessionId=$id\n\n".toByteArray())
                 out.flush()
                 // Ends when the client goes away (a write fails), MCP is turned off or the token changes.
-                while (cfg.mcpEnabled && McpCore.tokenMatches(session.token, cfg.mcpToken)) {
+                while (valid()) {
                     val message = session.queue.poll(15, TimeUnit.SECONDS)
+                    if (!valid()) break
                     out.write((if (message != null) "event: message\ndata: $message\n\n" else ": keep-alive\n\n").toByteArray())
                     out.flush()
                 }
-            } finally { sessions.remove(id) }
-        })
+            },
+            streamAuthorized = ::valid,
+            onClose = { sessions.remove(id, session) },
+        )
     }
 
     private fun version() = try { ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName ?: "" } catch (_: Exception) { "" }

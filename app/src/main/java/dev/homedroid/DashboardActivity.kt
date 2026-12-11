@@ -127,6 +127,7 @@ class DashboardActivity : MobileActivity() {
         }
         val engineVersion = WebView.getCurrentWebViewPackage()?.versionName?.substringBefore('.')?.toIntOrNull()
         if (engineVersion != null && engineVersion < 86) {
+            unsupportedWebView = true
             showError("Update Android System WebView to use the control panel inside Homedroid. You can also use a current browser. Use Back to Homedroid for native settings and app controls.")
             browser.visibility = View.VISIBLE
             retry.text = "Update System WebView"
@@ -134,9 +135,13 @@ class DashboardActivity : MobileActivity() {
                 runCatching { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://play.google.com/store/apps/details?id=com.google.android.webview"))) }
                     .onFailure { Toast.makeText(this, "Update your WebView provider through your phone's app store", Toast.LENGTH_LONG).show() }
             }
-        } else if (ServerService.active) connect()
-        else showError("Start your server to use the control panel on this phone.")
+        } else if (!ServerService.active) {
+            showError("Start your server to use the control panel on this phone.")
+        }
     }
+
+    private var unsupportedWebView = false
+    private var connected = false
 
     private fun connect() {
         if (starting) return
@@ -158,6 +163,7 @@ class DashboardActivity : MobileActivity() {
                 if (isFinishing || isDestroyed) return@runOnUiThread
                 starting = false; retry.isEnabled = true
                 result.onSuccess { cookie ->
+                    connected = true
                     // The second cookie tells the firewall this is the phone itself, not a tunnel.
                     CookieManager.getInstance().setCookie(base, cookie) {
                         CookieManager.getInstance().setCookie(base, Dashboard.panelCookie()) {
@@ -198,7 +204,10 @@ class DashboardActivity : MobileActivity() {
     @Deprecated("Legacy back callback for API 29–32")
     override fun onBackPressed() { goBack() }
     override fun onPause() { web.onPause(); super.onPause() }
-    override fun onResumeUnlocked() { if (::web.isInitialized) web.onResume() }
+    override fun onResumeUnlocked() {
+        if (::web.isInitialized) web.onResume()
+        if (!unsupportedWebView && !connected && ServerService.active) connect()
+    }
     override fun onDestroy() {
         upload?.onReceiveValue(null); upload = null; worker.shutdownNow()
         web.stopLoading(); web.destroy(); super.onDestroy()

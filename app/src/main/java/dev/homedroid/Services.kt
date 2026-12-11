@@ -58,7 +58,7 @@ object Services {
                     "-authorized-keys", p.authorizedKeys.path,
                     "-home", p.home.path,
                 ) + LogStoreCore.sshdSessionLogArgs(p.sessionLog.path, c.memoryOnlyLogs) + listOf(
-                    "-terminal-listen", "127.0.0.1:${Terminal.port(c.sshPort)}",
+                    "-terminal-listen", "unix:${p.terminalSocket.path}",
                 ),
                 mapOf("HOMEDROID_TERMINAL_TOKEN" to Terminal.token),
             )

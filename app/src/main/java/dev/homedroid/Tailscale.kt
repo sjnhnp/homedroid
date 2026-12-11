@@ -63,15 +63,23 @@ class Tailscale(private val p: Paths, private val c: Config) {
         if (!waitForSocket()) return remember("tailscaled isn't running")
         val key = c.tailscaleAuthKey
         if (key.isNotEmpty()) {
-            authKeyFile.writeText(key)
-            authKeyFile.setReadable(false, false); authKeyFile.setReadable(true, true)
+            authKeyFile.parentFile?.mkdirs()
+            val tmp = File.createTempFile("authkey-", ".tmp", authKeyFile.parentFile)
+            tmp.setReadable(false, false); tmp.setReadable(true, true)
+            tmp.setWritable(false, false); tmp.setWritable(true, true)
+            tmp.writeText(key)
+            if (!tmp.renameTo(authKeyFile)) { tmp.delete(); authKeyFile.writeText(key); authKeyFile.setReadable(false, false); authKeyFile.setReadable(true, true) }
         } else authKeyFile.delete()
         val args = mutableListOf("up", "--reset", "--timeout=${if (key.isEmpty()) 5 else 45}s", "--hostname=${c.tailscaleHostname}")
         if (key.isNotEmpty()) args += "--auth-key=file:${authKeyFile.path}"
         if (c.tailscaleExitNode) args += "--advertise-exit-node"
         c.tailscaleRoutes.takeIf { it.isNotEmpty() }?.let { args += "--advertise-routes=$it" }
         c.tailscaleTags.takeIf { it.isNotEmpty() }?.let { args += "--advertise-tags=$it" }
-        val (rc, out) = cli(args, 60)
+        val (rc, out) = try {
+            cli(args, 60)
+        } finally {
+            authKeyFile.delete()
+        }
         // A timeout while waiting for the user to log in is expected.
         val loginPending = "To authenticate" in out || "timeout waiting" in out
         if (rc != 0 && !loginPending) return remember(out.lines().lastOrNull { it.isNotBlank() } ?: "tailscale up failed ($rc)")

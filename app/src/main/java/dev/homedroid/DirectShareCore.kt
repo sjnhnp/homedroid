@@ -14,7 +14,7 @@ class DirectShareCore(private val clock: () -> Long = { TimeUnit.NANOSECONDS.toM
         fun json() = JSONObject().put("type", type).put("sdp", sdp)
     }
 
-    private class Room(val host: String, var invite: String?, var until: Long) {
+    private class Room(val host: String, var invite: String?, var until: Long, val owner: String = "") {
         var guest: String? = null
         var offer: Description? = null
         var answer: Description? = null
@@ -26,7 +26,7 @@ class DirectShareCore(private val clock: () -> Long = { TimeUnit.NANOSECONDS.toM
             .put("peer", JSONObject().put("id", peerId).put("kind", peerKind))
     }
 
-    private class Visitor(val scope: String, val kind: String, val token: String, var until: Long) {
+    private class Visitor(val scope: String, val kind: String, val token: String, var until: Long, val client: String = "") {
         var seat: Seat? = null
     }
 
@@ -34,11 +34,11 @@ class DirectShareCore(private val clock: () -> Long = { TimeUnit.NANOSECONDS.toM
     private val rooms = mutableMapOf<String, Room>()
     private val visitors = mutableMapOf<String, Visitor>()
 
-    @Synchronized fun handle(action: String, body: JSONObject, scope: String? = null): JSONObject {
+    @Synchronized fun handle(action: String, body: JSONObject, scope: String? = null, client: String = ""): JSONObject {
         val now = clock()
         rooms.values.removeAll { it.until <= now }
         visitors.values.removeAll { it.until <= now }
-        if (action in LOBBY_ACTIONS) return lobby(action, body, scope ?: throw Problem(403, "LAN required"), now)
+        if (action in LOBBY_ACTIONS) return lobby(action, body, scope ?: throw Problem(403, "LAN required"), now, client)
         if (action == "create") return create(body, now)
 
         val fields = if (action == "signal") setOf("room", "token", "description") else setOf("room", "token")
@@ -81,21 +81,27 @@ class DirectShareCore(private val clock: () -> Long = { TimeUnit.NANOSECONDS.toM
         return JSONObject().put("room", id).put("token", room.host).put("invite", room.invite)
     }
 
-    private fun newRoom(now: Long, invite: String?): Pair<String, Room> {
+    private fun newRoom(now: Long, invite: String?, owner: String = ""): Pair<String, Room> {
         if (rooms.size >= MAX_ROOMS) throw Problem(429, "Too many share rooms")
+        if (owner.isNotEmpty() && rooms.values.count { it.owner == owner } >= MAX_ROOMS_PER_CLIENT) {
+            throw Problem(429, "Too many share rooms from this device")
+        }
         val id = newId(rooms)
-        val room = Room(secret(TOKEN_BYTES), invite, now + ROOM_MS)
+        val room = Room(secret(TOKEN_BYTES), invite, now + ROOM_MS, owner)
         rooms[id] = room
         return id to room
     }
 
-    private fun lobby(action: String, body: JSONObject, scope: String, now: Long): JSONObject {
+    private fun lobby(action: String, body: JSONObject, scope: String, now: Long, client: String): JSONObject {
         if (action == "enter") {
             val kind = body.opt("kind") as? String ?: invalid()
             if (body.length() != 1 || kind !in DEVICE_KINDS) invalid()
             if (visitors.size >= MAX_VISITORS) throw Problem(429, "Too many devices")
+            if (client.isNotEmpty() && visitors.values.count { it.client == client } >= MAX_VISITORS_PER_CLIENT) {
+                throw Problem(429, "Too many devices from this address")
+            }
             val id = newId(visitors)
-            val visitor = Visitor(scope, kind, secret(TOKEN_BYTES), now + PRESENCE_MS)
+            val visitor = Visitor(scope, kind, secret(TOKEN_BYTES), now + PRESENCE_MS, client)
             visitors[id] = visitor
             return JSONObject().put("device", id).put("key", visitor.token)
         }
@@ -127,7 +133,7 @@ class DirectShareCore(private val clock: () -> Long = { TimeUnit.NANOSECONDS.toM
         val peer = visitors[peerId]?.takeIf { it.scope == visitor.scope } ?: missing()
         if (peer.seat != null) conflict()
 
-        val (roomId, room) = newRoom(now, null)
+        val (roomId, room) = newRoom(now, null, visitor.client)
         val guest = secret(TOKEN_BYTES)
         room.guest = guest
         peer.seat = Seat(roomId, guest, false, id, visitor.kind)
@@ -177,6 +183,8 @@ class DirectShareCore(private val clock: () -> Long = { TimeUnit.NANOSECONDS.toM
         const val MAX_VISITORS = 48
         const val PRESENCE_MS = 30_000L
         const val MAX_ROOMS = 32
+        const val MAX_ROOMS_PER_CLIENT = 4
+        const val MAX_VISITORS_PER_CLIENT = 6
         const val ROOM_MS = 5 * 60_000L
         const val CLOSED_MS = 15_000L
         const val MAX_SDP = 32 * 1024

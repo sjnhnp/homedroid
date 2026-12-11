@@ -27,8 +27,22 @@ object FirewallCore {
 
     /** An IPv4 or IPv6 literal (zone and brackets allowed); IPv4-mapped IPv6 comes back as IPv4. */
     fun parseIp(raw: String): ByteArray? {
-        val s = raw.trim().removePrefix("[").substringBefore(']').substringBefore('%')
-        if (':' !in s) return parseV4(s)
+        val trimmed = raw.trim()
+        val unbracketed = when {
+            trimmed.startsWith("[") -> {
+                if (!trimmed.endsWith("]") || trimmed.indexOf(']') != trimmed.length - 1) return null
+                trimmed.substring(1, trimmed.length - 1)
+            }
+            ']' in trimmed -> return null
+            else -> trimmed
+        }
+        val pct = unbracketed.indexOf('%')
+        val s = if (pct >= 0) {
+            val zone = unbracketed.substring(pct + 1)
+            if (zone.isEmpty() || !Regex("[A-Za-z0-9._-]+").matches(zone)) return null
+            unbracketed.substring(0, pct)
+        } else unbracketed
+        if (':' !in s) return if (pct >= 0) null else parseV4(s)
         val v6 = parseV6(s) ?: return null
         val mapped = (0 until 10).all { v6[it] == 0.toByte() } && v6[10] == 0xff.toByte() && v6[11] == 0xff.toByte()
         return if (mapped) v6.copyOfRange(12, 16) else v6
@@ -163,12 +177,11 @@ object FirewallCore {
         if (deny.isEmpty() && allow.isEmpty()) return null
         return buildString {
             if (deny.isNotEmpty()) {
-                append("\t@homedroid_denied {\n\t\tclient_ip ").append(deny.joinToString(" ")).append("\n")
-                append("\t\tnot client_ip 127.0.0.0/8 ::1\n\t}\n")
+                append("\t@homedroid_denied {\n\t\tclient_ip ").append(deny.joinToString(" ")).append("\n\t}\n")
                 append("\trespond @homedroid_denied \"Forbidden\" 403\n")
             }
             if (allow.isNotEmpty()) {
-                append("\t@homedroid_unlisted not client_ip ").append((allow + listOf("127.0.0.0/8", "::1")).joinToString(" ")).append("\n")
+                append("\t@homedroid_unlisted not client_ip ").append(allow.joinToString(" ")).append("\n")
                 append("\trespond @homedroid_unlisted \"Forbidden\" 403\n")
             }
         }
@@ -184,9 +197,22 @@ class Firewall(ctx: Context, private val onWebChange: () -> String?) {
     @Volatile var rules: List<FirewallCore.Rule> = load()
         private set
 
-    private fun load(): List<FirewallCore.Rule> = try {
-        FirewallCore.rules(JSONObject(file.readText())).getOrDefault(emptyList())
-    } catch (_: Exception) { emptyList() }
+    private fun load(): List<FirewallCore.Rule> {
+        if (!file.exists()) return emptyList()
+        return try {
+            FirewallCore.rules(JSONObject(file.readText())).getOrElse { failClosed(it.message) }
+        } catch (e: Exception) {
+            failClosed(e.message)
+        }
+    }
+
+    private fun failClosed(reason: String?): List<FirewallCore.Rule> {
+        Jobs.line("Firewall: could not read firewall.json (${reason ?: "corrupt"}); failing closed for non-panel clients")
+        return listOf(
+            FirewallCore.Rule("deny", FirewallCore.parseCidr("0.0.0.0/0")!!, "all", "fail-closed"),
+            FirewallCore.Rule("deny", FirewallCore.parseCidr("::/0")!!, "all", "fail-closed"),
+        )
+    }
 
     fun allows(r: Request) = FirewallCore.allows(rules, "dashboard", FirewallCore.clientIp(r.remote), r.panel)
 

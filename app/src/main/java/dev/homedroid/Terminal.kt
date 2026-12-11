@@ -53,7 +53,13 @@ object Terminal {
 
     /** Upgrades [r] to a WebSocket running a shell, or explains why not. */
     /** [fromPeer]: forwarded by another phone in the cluster, which checked the browser's origin itself. */
-    fun open(r: Request, running: Boolean, fromPeer: Boolean = false, authorized: () -> Boolean = { false }): Response {
+    fun open(
+        r: Request,
+        running: Boolean,
+        fromPeer: Boolean = false,
+        socketPath: String? = null,
+        authorized: () -> Boolean = { false },
+    ): Response {
         val key = r.headers["sec-websocket-key"]
         if (r.headers["upgrade"]?.lowercase() != "websocket" || key == null) return Response.error(400, "expected a WebSocket")
         // Cookies ride along on cross-site WebSockets too, so insist on this origin.
@@ -69,33 +75,49 @@ object Terminal {
         return Response(
             101, ByteArray(0), "",
             mapOf("Upgrade" to "websocket", "Connection" to "Upgrade", "Sec-WebSocket-Accept" to accept),
-            upgrade = { input, output -> relay(input, output, cols, rows, alpine, r.remote) },
+            upgrade = { input, output -> relay(input, output, cols, rows, alpine, r.remote, socketPath) },
             upgradeAuthorized = authorized,
         )
     }
 
-    private fun relay(input: InputStream, output: OutputStream, cols: Int, rows: Int, alpine: Boolean, ip: String) {
+    private fun relay(input: InputStream, output: OutputStream, cols: Int, rows: Int, alpine: Boolean, ip: String, socketPath: String?) {
         val ws = WebSocket(input, output)
-        val shell = try {
-            Socket().apply { connect(InetSocketAddress("127.0.0.1", port()), 3000) }
+        val local: android.net.LocalSocket?
+        val tcp: Socket?
+        try {
+            if (socketPath != null) {
+                local = android.net.LocalSocket().apply {
+                    connect(android.net.LocalSocketAddress(socketPath, android.net.LocalSocketAddress.Namespace.FILESYSTEM))
+                }
+                tcp = null
+            } else {
+                local = null
+                tcp = Socket().apply { connect(InetSocketAddress("127.0.0.1", port()), 3000) }
+            }
         } catch (e: IOException) {
-            android.util.Log.w("Homedroid", "web terminal: can't reach sshd on 127.0.0.1:${port()}", e)
+            android.util.Log.w("Homedroid", "web terminal: can't reach sshd (${socketPath ?: "127.0.0.1:${port()}"})", e)
             ws.send("The shell service isn't running yet, so the terminal can't start. Try again in a moment.\r\n".toByteArray())
             ws.close()
             return
         }
-        shell.use {
-            val toShell = DataOutputStream(shell.getOutputStream().buffered())
+        val closeShell = {
+            runCatching { local?.close() }
+            runCatching { tcp?.close() }
+            Unit
+        }
+        try {
+            val shellOut = local?.outputStream ?: tcp!!.getOutputStream()
+            val shellIn = local?.inputStream ?: tcp!!.getInputStream()
+            val toShell = DataOutputStream(shellOut.buffered())
             val hello = JSONObject().put("token", token).put("cols", cols).put("rows", rows).put("alpine", alpine).put("ip", ip)
             toShell.write((hello.toString() + "\n").toByteArray())
             toShell.flush()
             // Shell output to the browser, on its own thread.
             val pump = Thread({
                 val buf = ByteArray(16 * 1024)
-                val fromShell = shell.getInputStream()
                 try {
                     while (true) {
-                        val n = fromShell.read(buf)
+                        val n = shellIn.read(buf)
                         if (n < 0) break
                         ws.send(buf.copyOf(n))
                     }
@@ -127,8 +149,10 @@ object Terminal {
                 }
             } catch (_: Exception) {
             }
-            shell.close()
+            closeShell()
             pump.join(2000)
+        } finally {
+            closeShell()
         }
     }
 }

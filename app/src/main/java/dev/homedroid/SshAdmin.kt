@@ -57,10 +57,17 @@ class SshAdmin(private val paths: Paths, private val alpine: Alpine) {
         } catch (_: IllegalArgumentException) {
             return null
         }
+        if (blob.size < 16) return null
+        // Verify OpenSSH wire-format key type prefix matches declared key type.
+        val typeLen = ((blob[0].toInt() and 0xff) shl 24) or ((blob[1].toInt() and 0xff) shl 16) or
+            ((blob[2].toInt() and 0xff) shl 8) or (blob[3].toInt() and 0xff)
+        if (typeLen <= 0 || 4 + typeLen > blob.size) return null
+        val embeddedType = String(blob, 4, typeLen, Charsets.US_ASCII)
+        if (embeddedType != parts[i]) return null
         return Key(line, parts[i], blob, parts.drop(i + 2).joinToString(" "))
     }
 
-    private fun addKey(o: JSONObject): Response {
+    @Synchronized private fun addKey(o: JSONObject): Response {
         val text = o.optString("key").trim()
         val key = parse(text)?.takeIf { text.split(Regex("\\s+")).first() in TYPES }
             ?: return Response.error(400, "that isn't a public key: paste a line like ssh-ed25519 AAAA… you@laptop (from ~/.ssh/id_ed25519.pub)")
@@ -72,7 +79,7 @@ class SshAdmin(private val paths: Paths, private val alpine: Alpine) {
         return Response.json(JSONObject().put("fingerprint", key.fingerprint).put("name", name), 201)
     }
 
-    private fun removeKey(fingerprint: String): Response {
+    @Synchronized private fun removeKey(fingerprint: String): Response {
         val lines = paths.authorizedKeys.takeIf { it.exists() }?.readLines().orEmpty()
         val kept = lines.filter { parse(it)?.fingerprint != fingerprint }
         if (kept.size == lines.size) return Response.error(404, "no such key")
@@ -81,15 +88,23 @@ class SshAdmin(private val paths: Paths, private val alpine: Alpine) {
     }
 
     /** sshd re-reads the file on every login, so a replaced file takes effect at once. */
-    private fun write(text: String) {
+    @Synchronized private fun write(text: String) {
         paths.authorizedKeys.parentFile!!.mkdirs()
-        val tmp = File(paths.authorizedKeys.path + ".tmp")
-        tmp.writeText(text)
-        tmp.renameTo(paths.authorizedKeys)
+        writeDurably(paths.authorizedKeys, text.toByteArray())
     }
 
-    private fun tail(f: File, n: Int): List<String> =
-        if (!f.exists()) emptyList() else f.readLines().filter { it.isNotBlank() }.takeLast(n)
+    private fun tail(f: File, n: Int): List<String> {
+        if (!f.exists()) return emptyList()
+        val ring = ArrayDeque<String>(n + 1)
+        f.bufferedReader().useLines { lines ->
+            for (line in lines) {
+                if (line.isBlank()) continue
+                if (ring.size == n) ring.removeFirst()
+                ring.addLast(line)
+            }
+        }
+        return ring.toList()
+    }
 
     companion object {
         private val TYPES = setOf(

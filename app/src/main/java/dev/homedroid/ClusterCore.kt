@@ -208,9 +208,25 @@ class PeerResponse(
     /** The server's certificate fingerprint. */
     val fingerprint: String,
 ) : java.io.Closeable {
-    fun text(): String = body.use { it.readBytes().toString(Charsets.UTF_8) }
+    fun text(): String = body.use { input ->
+        val out = java.io.ByteArrayOutputStream()
+        val buf = ByteArray(16 * 1024)
+        var total = 0
+        while (true) {
+            val n = input.read(buf)
+            if (n < 0) break
+            total += n
+            if (total > MAX_TEXT_BYTES) throw IOException("peer response too large")
+            out.write(buf, 0, n)
+        }
+        out.toString(Charsets.UTF_8.name())
+    }
     fun json(): JSONObject = JSONObject(text().ifEmpty { "{}" })
     override fun close() = try { socket.close() } catch (_: IOException) {}
+
+    companion object {
+        private const val MAX_TEXT_BYTES = 4 shl 20
+    }
 }
 
 /** HTTP/1.1 over the cluster's TLS: one request per connection, like the server. */
@@ -243,7 +259,13 @@ object PeerHttp {
                 val line = readLine(input) ?: throw IOException("truncated response")
                 if (line.isEmpty()) break
                 val i = line.indexOf(':')
-                if (i > 0) h[line.substring(0, i).trim().lowercase()] = line.substring(i + 1).trim()
+                if (i > 0) {
+                    val k = line.substring(0, i).trim().lowercase()
+                    val v = line.substring(i + 1).trim()
+                    if (k.none { it == '\r' || it == '\n' } && v.none { it == '\r' || it == '\n' || it.code < 32 && it != '\t' }) {
+                        h[k] = v
+                    }
+                }
                 if (h.size > 64) throw IOException("too many headers")
             }
             val size = h["content-length"]?.toLongOrNull()
@@ -384,12 +406,17 @@ class ClusterState(
         val now = clock()
         expire(now)
         if (peer.fingerprint == selfFingerprint || peer.id == id) return Result.failure(IllegalArgumentException("A phone can't pair with itself"))
-        val recent = attempts.getOrPut(address) { mutableListOf() }.apply { removeAll { now - it > RATE_WINDOW } }
+        val addrKey = addressBucket(address)
+        val recent = attempts.getOrPut(addrKey) { mutableListOf() }.apply { removeAll { now - it > RATE_WINDOW } }
         if (recent.size >= RATE_LIMIT && pending[peer.fingerprint] == null) {
             return Result.failure(IllegalStateException("Too many pairing requests; try again in a few minutes"))
         }
         pending[peer.fingerprint]?.let { if (it.state == "pending") return Result.success(it.code) }
         recent.add(now)
+        if (attempts.size > 1024) {
+            attempts.entries.removeAll { (_, ts) -> ts.removeAll { now - it > RATE_WINDOW }; ts.isEmpty() }
+            while (attempts.size > 1024) attempts.remove(attempts.keys.first())
+        }
         while (pending.size >= MAX_PENDING) pending.remove(pending.keys.first())
         val code = code(selfFingerprint, peer.fingerprint)
         pending[peer.fingerprint] = Pending(peer, code, now)
@@ -464,8 +491,15 @@ class ClusterState(
         if (changed) save()
     }
 
+    private fun addressBucket(address: String): String {
+        val ip = FirewallCore.parseIp(address) ?: return address
+        return if (ip.size == 16) FirewallCore.format(ByteArray(16) { i -> if (i < 8) ip[i] else 0 }) + "/64"
+        else FirewallCore.format(ip)
+    }
+
     private fun expire(now: Long) {
         pending.entries.removeAll { now - it.value.created > PAIR_TIMEOUT }
+        attempts.entries.removeAll { (_, ts) -> ts.removeAll { now - it > RATE_WINDOW }; ts.isEmpty() }
     }
 
     @Synchronized private fun save() = persist(JSONObject().put("id", id).put("name", name)

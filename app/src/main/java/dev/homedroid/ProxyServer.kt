@@ -40,7 +40,11 @@ class ProxyServer(
 
     private val servers = mutableListOf<ServerSocket>()
     private val live = ConcurrentHashMap.newKeySet<java.io.Closeable>()
-    private val pool = Executors.newCachedThreadPool(ThreadFactory { r -> Thread(r, "repeater").apply { isDaemon = true } })
+    private val pool = java.util.concurrent.ThreadPoolExecutor(
+        8, MAX_CONNECTIONS * 2, 60L, java.util.concurrent.TimeUnit.SECONDS,
+        java.util.concurrent.SynchronousQueue(),
+        ThreadFactory { r -> Thread(r, "repeater").apply { isDaemon = true } },
+    )
     @Volatile private var stopped = false
 
     val localHttpPort get() = servers.getOrNull(0)?.localPort ?: httpPort
@@ -242,6 +246,9 @@ class ProxyServer(
             out.flush()
             val peerIp = client.inetAddress
             val clientAddr = java.util.concurrent.atomic.AtomicReference<InetSocketAddress?>()
+            val contacted = ConcurrentHashMap.newKeySet<InetAddress>()
+            inbound.soTimeout = IDLE_TIMEOUT_MS
+            outbound.soTimeout = IDLE_TIMEOUT_MS
             val reader = pool.submit {
                 val buf = ByteArray(65535)
                 val pkt = DatagramPacket(buf, buf.size)
@@ -252,8 +259,9 @@ class ProxyServer(
                         if (pkt.address != peerIp) continue
                         clientAddr.set(InetSocketAddress(pkt.address, pkt.port))
                         val u = RepeaterCore.Socks5.parseUdp(buf, pkt.length) ?: continue
-                        if (u.frag != 0) continue // fragmentation is optional and rarely used
+                        if (u.frag != 0 || u.port !in 1..65535) continue // fragmentation is optional and rarely used
                         val dest = try { resolve(u.host).filter(policy).firstOrNull() } catch (_: IOException) { null } ?: continue
+                        if (contacted.size < 256) contacted.add(dest)
                         outbound.send(DatagramPacket(u.payload, u.payload.size, dest, u.port))
                         bytesUp.addAndGet(u.payload.size.toLong())
                     }
@@ -267,14 +275,15 @@ class ProxyServer(
                         pkt.length = buf.size
                         outbound.receive(pkt)
                         val to = clientAddr.get() ?: continue
+                        if (pkt.address !in contacted || !policy(pkt.address)) continue
                         val data = RepeaterCore.Socks5.buildUdp(pkt.address.address, pkt.port, buf.copyOf(pkt.length))
                         inbound.send(DatagramPacket(data, data.size, to))
                         bytesDown.addAndGet(pkt.length.toLong())
                     }
                 } catch (_: IOException) { }
             }
-            // The association ends when the client closes (or drops) its control connection.
-            client.soTimeout = 0
+            // The association ends when the client closes its control connection or stays idle.
+            client.soTimeout = IDLE_TIMEOUT_MS
             try { while (input.read() >= 0) { /* ignore */ } } catch (_: IOException) { }
             reader.cancel(true); replies.cancel(true)
         } finally {
@@ -288,7 +297,11 @@ class ProxyServer(
         val input = BufferedInputStream(client.getInputStream())
         val out = client.getOutputStream()
         val line = readLine(input) ?: return
-        while (true) { if (readLine(input).isNullOrEmpty()) break }
+        var headers = 0
+        while (true) {
+            if (++headers > 64) { respond(out, 400, "Bad Request", "Too many headers"); return }
+            if (readLine(input).isNullOrEmpty()) break
+        }
         val parts = line.split(' ')
         val path = parts.getOrNull(1)?.substringBefore('?')
         if (parts.size != 3 || parts[0] !in setOf("GET", "HEAD")) { respond(out, 405, "Method Not Allowed", "GET only"); return }
