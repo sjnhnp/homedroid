@@ -42,8 +42,9 @@ class Oci(
     fun pull(ref: String, dest: File, log: (String) -> Unit) {
         val image = parse(ref)
         log("Pulling $ref")
-        var manifest = fetchJson(image, "manifests/${image.reference}", MANIFEST_TYPES)
-        var resolvedDigest: String? = null
+        val initialExpected = if (image.reference.startsWith("sha256:")) requireDigest(image.reference) else null
+        var manifest = fetchJson(image, "manifests/${image.reference}", MANIFEST_TYPES, expectedDigest = initialExpected)
+        var resolvedDigest: String? = initialExpected
         if (manifest.has("manifests")) {
             val list = manifest.getJSONArray("manifests")
             val match = (0 until list.length()).map(list::getJSONObject).firstOrNull { m ->
@@ -51,31 +52,43 @@ class Oci(
                 p.optString("os") == "linux" && p.optString("architecture") == arch &&
                     (arch != "arm" || p.optString("variant", "v7") == "v7")
             } ?: throw IOException("$ref has no linux/$arch image")
-            resolvedDigest = match.getString("digest")
-            manifest = fetchJson(image, "manifests/$resolvedDigest", MANIFEST_TYPES)
+            resolvedDigest = requireDigest(match.getString("digest"))
+            manifest = fetchJson(image, "manifests/$resolvedDigest", MANIFEST_TYPES, expectedDigest = resolvedDigest)
         }
-        val configDigest = manifest.getJSONObject("config").getString("digest")
+        val configDigest = requireDigest(manifest.getJSONObject("config").getString("digest"))
         if (resolvedDigest == null) resolvedDigest = configDigest
-        val config = fetchJson(image, "blobs/$configDigest", "*/*")
+        val config = fetchJson(image, "blobs/$configDigest", "*/*", expectedDigest = configDigest)
 
         val partial = File(dest.path + ".partial")
         partial.deleteRecursivelyNoFollow()
-        val tar = Tar(partial, oci = true)
-        val layers = manifest.getJSONArray("layers")
-        for (i in 0 until layers.length()) {
-            val layer = layers.getJSONObject(i)
-            val digest = layer.getString("digest")
-            val type = layer.optString("mediaType")
-            if (!supportsLayer(type)) throw IOException("unsupported layer type $type")
-            log("  layer ${i + 1}/${layers.length()}: ${layer.optLong("size") shr 20} MB")
-            open(image, "blobs/$digest", "*/*").use { raw ->
-                extractLayer(raw, type, digest, tar::extract, zstd)
+        try {
+            val tar = Tar(partial, oci = true)
+            val layers = manifest.getJSONArray("layers")
+            for (i in 0 until layers.length()) {
+                val layer = layers.getJSONObject(i)
+                val digest = requireDigest(layer.getString("digest"))
+                val type = layer.optString("mediaType")
+                if (!supportsLayer(type)) throw IOException("unsupported layer type $type")
+                log("  layer ${i + 1}/${layers.length()}: ${layer.optLong("size") shr 20} MB")
+                open(image, "blobs/$digest", "*/*").use { raw ->
+                    extractLayer(raw, type, digest, tar::extract, zstd)
+                }
             }
+            File(partial, CONFIG_FILE).writeText(config.getJSONObject("config").toString())
+            writeMeta(partial, ref, resolvedDigest ?: configDigest)
+            val old = File(dest.path + ".old")
+            old.deleteRecursivelyNoFollow()
+            val hadDest = dest.exists()
+            if (hadDest && !dest.renameTo(old)) throw IOException("could not replace previous image")
+            if (!partial.renameTo(dest)) {
+                if (hadDest) old.renameTo(dest)
+                throw IOException("could not move image into place")
+            }
+            old.deleteRecursivelyNoFollow()
+        } catch (t: Throwable) {
+            partial.deleteRecursivelyNoFollow()
+            throw t
         }
-        File(partial, CONFIG_FILE).writeText(config.getJSONObject("config").toString())
-        writeMeta(partial, ref, resolvedDigest ?: configDigest)
-        dest.deleteRecursivelyNoFollow()
-        if (!partial.renameTo(dest)) throw IOException("could not move image into place")
         log("  done")
     }
 
@@ -108,8 +121,14 @@ class Oci(
         return ImageRef(registry, repo, reference)
     }
 
-    private fun fetchJson(image: ImageRef, path: String, accept: String) =
-        open(image, path, accept).use { JSONObject(it.readBytes().toString(Charsets.UTF_8)) }
+    private fun fetchJson(image: ImageRef, path: String, accept: String, expectedDigest: String? = null): JSONObject {
+        val bytes = open(image, path, accept).use { readBounded(it, MAX_JSON_BYTES) }
+        if (expectedDigest != null) {
+            val actual = sha256Digest(bytes)
+            if (actual != expectedDigest) throw IOException("$path digest mismatch (expected $expectedDigest, got $actual)")
+        }
+        return JSONObject(bytes.toString(Charsets.UTF_8))
+    }
 
     /** GET from the registry, handling anonymous token auth and blob redirects. */
     private fun open(image: ImageRef, path: String, accept: String): InputStream {
@@ -128,23 +147,34 @@ class Oci(
                 200 -> return c.inputStream
                 301, 302, 303, 307, 308 -> {
                     // Blob storage URLs are pre-signed; the registry token must not follow.
-                    url = URL(url, c.getHeaderField("Location"))
-                    withAuth = false
+                    val loc = c.getHeaderField("Location")
                     c.disconnect()
+                    if (loc.isNullOrBlank()) throw IOException("${image.repo} $path: redirect missing Location")
+                    val next = URL(url, loc)
+                    if (!next.protocol.equals("https", ignoreCase = true)) {
+                        throw IOException("${image.repo} $path: refusing non-HTTPS redirect")
+                    }
+                    url = next
+                    withAuth = false
                 }
                 401 -> {
-                    if (image.token != null || !withAuth) throw IOException("${image.repo}: not authorized")
-                    image.token = token(c.getHeaderField("WWW-Authenticate") ?: throw IOException("no auth challenge"), image)
+                    val challenge = c.getHeaderField("WWW-Authenticate")
                     c.disconnect()
+                    if (image.token != null || !withAuth) throw IOException("${image.repo}: not authorized")
+                    image.token = token(challenge ?: throw IOException("no auth challenge"), image)
                 }
                 429, 500, 502, 503, 504 -> {
                     // Rate limited or briefly unavailable: wait as asked, then retry.
-                    if (++retries > 5) throw IOException("${image.repo} $path: HTTP $code, try again later")
-                    val wait = c.getHeaderField("Retry-After")?.toLongOrNull()?.coerceIn(1, 300) ?: (15L * retries)
+                    val retryAfter = c.getHeaderField("Retry-After")?.toLongOrNull()?.coerceIn(1, 300)
                     c.disconnect()
+                    if (++retries > 5) throw IOException("${image.repo} $path: HTTP $code, try again later")
+                    val wait = retryAfter ?: (15L * retries)
                     Thread.sleep(wait * 1000)
                 }
-                else -> throw IOException("${image.repo} $path: HTTP $code")
+                else -> {
+                    c.disconnect()
+                    throw IOException("${image.repo} $path: HTTP $code")
+                }
             }
         }
         throw IOException("too many redirects or retries for ${image.repo}")
@@ -153,12 +183,23 @@ class Oci(
     private fun token(challenge: String, image: ImageRef): String {
         val params = Regex("""(\w+)="([^"]*)"""").findAll(challenge).associate { it.groupValues[1] to it.groupValues[2] }
         val realm = params["realm"] ?: throw IOException("bad auth challenge")
-        val service = params["service"]?.let { "&service=$it" }.orEmpty()
-        val scope = params["scope"] ?: "repository:${image.repo}:pull"
-        val c = URL("$realm?scope=$scope$service").openConnection() as HttpURLConnection
-        if (c.responseCode != 200) throw IOException("token request failed: HTTP ${c.responseCode}")
-        val o = JSONObject(c.inputStream.use { it.readBytes().toString(Charsets.UTF_8) })
-        return o.optString("token").ifEmpty { o.getString("access_token") }
+        val realmUrl = URL(realm)
+        if (!realmUrl.protocol.equals("https", ignoreCase = true)) throw IOException("refusing non-HTTPS auth realm")
+        val service = params["service"]?.let { "&service=" + java.net.URLEncoder.encode(it, "UTF-8") }.orEmpty()
+        val scope = java.net.URLEncoder.encode(params["scope"] ?: "repository:${image.repo}:pull", "UTF-8")
+        val sep = if ('?' in realm) '&' else '?'
+        val c = (URL("$realm${sep}scope=$scope$service").openConnection() as HttpURLConnection).apply {
+            instanceFollowRedirects = false
+            connectTimeout = 20_000
+            readTimeout = 30_000
+        }
+        try {
+            if (c.responseCode != 200) throw IOException("token request failed: HTTP ${c.responseCode}")
+            val o = JSONObject(c.inputStream.use { readBounded(it, MAX_JSON_BYTES).toString(Charsets.UTF_8) })
+            return o.optString("token").ifEmpty { o.getString("access_token") }
+        } finally {
+            c.disconnect()
+        }
     }
 
     companion object {
@@ -214,11 +255,43 @@ class Oci(
                 val input: InputStream = if (mediaType.endsWith("gzip")) GZIPInputStream(counted, 1 shl 16) else counted
                 extractTar(input)
             }
-            // Finish reading so the digest covers the whole blob.
+            // Finish reading bounded trailing bytes so the digest covers the whole blob.
             val buf = ByteArray(1 shl 16)
-            while (counted.read(buf) >= 0) Unit
+            var drained = 0L
+            while (true) {
+                val n = counted.read(buf)
+                if (n < 0) break
+                drained += n
+                if (drained > MAX_TRAILER_BYTES) throw IOException("layer $expectedDigest has unexpected trailing data")
+            }
             val actual = "sha256:" + md.digest().joinToString("") { "%02x".format(it) }
             if (actual != expectedDigest) throw IOException("layer $expectedDigest is corrupt")
+        }
+
+        private const val MAX_JSON_BYTES = 16 shl 20
+        private const val MAX_TRAILER_BYTES = 16L shl 20
+        private val SHA256_DIGEST = Regex("^sha256:[0-9a-f]{64}$")
+
+        internal fun requireDigest(digest: String): String {
+            if (!SHA256_DIGEST.matches(digest)) throw IOException("invalid OCI digest: ${digest.take(80)}")
+            return digest
+        }
+
+        internal fun sha256Digest(bytes: ByteArray): String =
+            "sha256:" + MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+
+        private fun readBounded(input: InputStream, limit: Int): ByteArray {
+            val out = java.io.ByteArrayOutputStream()
+            val buf = ByteArray(16 * 1024)
+            var total = 0
+            while (true) {
+                val n = input.read(buf)
+                if (n < 0) break
+                total += n
+                if (total > limit) throw IOException("registry response exceeds $limit bytes")
+                out.write(buf, 0, n)
+            }
+            return out.toByteArray()
         }
 
         private val MANIFEST_TYPES = listOf(

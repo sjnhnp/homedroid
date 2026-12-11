@@ -10,6 +10,8 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/creack/pty"
@@ -36,7 +38,24 @@ func serveTerminal(addr, token string) {
 		log.Printf("terminal: no token, not listening")
 		return
 	}
-	ln, err := net.Listen("tcp", addr)
+	var (
+		ln  net.Listener
+		err error
+	)
+	if strings.HasPrefix(addr, "unix:") {
+		sock := strings.TrimPrefix(addr, "unix:")
+		if err = os.MkdirAll(filepath.Dir(sock), 0o700); err != nil {
+			log.Printf("terminal: %v", err)
+			return
+		}
+		os.Remove(sock)
+		ln, err = net.Listen("unix", sock)
+		if err == nil {
+			os.Chmod(sock, 0o600)
+		}
+	} else {
+		ln, err = net.Listen("tcp", addr)
+	}
 	if err != nil {
 		log.Printf("terminal: %v", err)
 		return
@@ -89,13 +108,14 @@ func terminal(c net.Conn, token string) {
 	}
 	defer tty.Close()
 
+	done := make(chan struct{})
 	go func() {
 		io.Copy(c, tty)
 		c.Close()
 	}()
 	go func() {
 		// The browser left: hang up the whole session, like closing a terminal window.
-		defer hangup(cmd)
+		defer hangup(cmd, done)
 		head := make([]byte, 3)
 		buf := make([]byte, 1<<16)
 		for {
@@ -117,4 +137,5 @@ func terminal(c net.Conn, token string) {
 		}
 	}()
 	cmd.Wait()
+	close(done)
 }

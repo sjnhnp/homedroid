@@ -53,13 +53,14 @@ class LlamaRuntime(context: Context) {
         val b = bundle ?: return "This build has no on-phone AI runtime for this phone's CPU"
         val version = ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName
         val url = "https://github.com/$REPO/releases/download/v$version/${b.getString("file")}"
-        val tmp = File(ctx.cacheDir, "llama-runtime.tar.gz")
+        val tmp = File.createTempFile("llama-runtime-", ".tar.gz", ctx.cacheDir)
         try {
             val conn = (URL(url).openConnection() as HttpURLConnection).apply { connectTimeout = 15_000; readTimeout = 60_000 }
             try {
                 if (conn.responseCode != 200) return "Couldn't download the runtime (HTTP ${conn.responseCode}) from $url"
                 val total = conn.contentLengthLong
-                conn.inputStream.use { input -> tmp.outputStream().use { out -> copy(input, out, total) } }
+                if (total > MAX_RUNTIME_BYTES) return "Runtime bundle is larger than the ${MAX_RUNTIME_BYTES shr 20} MB limit"
+                conn.inputStream.use { input -> tmp.outputStream().use { out -> copy(input, out, total, MAX_RUNTIME_BYTES) } }
             } finally { conn.disconnect() }
             return install(tmp)
         } catch (e: IOException) {
@@ -69,28 +70,29 @@ class LlamaRuntime(context: Context) {
 
     /** Installs a bundle uploaded from the dashboard (for testing before a release exists). */
     fun upload(r: Request): String? {
-        if (r.length !in 1..(400L shl 20)) return "Upload the llama-runtime-$abi.tar.gz file"
-        val tmp = File(ctx.cacheDir, "llama-runtime.tar.gz")
+        if (r.length !in 1..MAX_RUNTIME_BYTES) return "Upload the llama-runtime-$abi.tar.gz file"
+        val tmp = File.createTempFile("llama-runtime-", ".tar.gz", ctx.cacheDir)
         try {
             tmp.outputStream().use { if (!r.bodyTo(it)) return "The upload was cut off" }
             return install(tmp)
         } finally { tmp.delete() }
     }
 
-    private fun copy(input: InputStream, out: java.io.OutputStream, total: Long) {
+    private fun copy(input: InputStream, out: java.io.OutputStream, total: Long, limit: Long) {
         val buf = ByteArray(1 shl 16)
         var done = 0L
         while (true) {
             val n = input.read(buf)
             if (n < 0) break
-            out.write(buf, 0, n)
             done += n
+            if (done > limit) throw IOException("download exceeds ${limit shr 20} MB limit")
+            out.write(buf, 0, n)
             progress = done to total
         }
     }
 
     /** Checks [tgz] against the hash this APK was built with and unpacks it into [dir]. */
-    @Synchronized private fun install(tgz: File): String? {
+    private fun install(tgz: File): String? = synchronized(INSTALL_LOCK) {
         val want = bundle?.optString("sha256") ?: return "This build has no runtime hash to check against"
         val got = MessageDigest.getInstance("SHA-256").let { md ->
             tgz.inputStream().use { s -> val buf = ByteArray(1 shl 16); while (true) { val n = s.read(buf); if (n < 0) break; md.update(buf, 0, n) } }
@@ -98,20 +100,40 @@ class LlamaRuntime(context: Context) {
         }
         if (got != want) return "That runtime doesn't belong to this version of Homedroid (checksum mismatch)"
         val next = File(dir.parentFile, "runtime.new")
-        next.deleteRecursively()
-        GZIPInputStream(tgz.inputStream().buffered(), 1 shl 16).use { Tar(next).extract(it) }
-        if (!File(next, "llama-server").isFile) { next.deleteRecursively(); return "The runtime archive has no llama-server" }
+        deleteTreeNoFollow(next)
+        try {
+            GZIPInputStream(tgz.inputStream().buffered(), 1 shl 16).use { Tar(next).extract(it) }
+        } catch (e: IOException) {
+            deleteTreeNoFollow(next)
+            return "Couldn't unpack the runtime: ${e.message}"
+        }
+        if (!File(next, "llama-server").isFile) { deleteTreeNoFollow(next); return "The runtime archive has no llama-server" }
         File(next, ".sha256").writeText(want)
         val old = File(dir.parentFile, "runtime.old")
-        old.deleteRecursively()
-        if (dir.exists() && !dir.renameTo(old)) return "Couldn't replace the old runtime"
-        if (!next.renameTo(dir)) return "Couldn't install the runtime"
-        old.deleteRecursively()
+        deleteTreeNoFollow(old)
+        val hadDir = dir.exists()
+        if (hadDir && !dir.renameTo(old)) {
+            deleteTreeNoFollow(next)
+            return "Couldn't replace the old runtime"
+        }
+        if (!next.renameTo(dir)) {
+            if (hadDir) old.renameTo(dir)
+            deleteTreeNoFollow(next)
+            return "Couldn't install the runtime"
+        }
+        deleteTreeNoFollow(old)
         devices = null
-        return null
+        null
     }
 
-    fun remove() { dir.deleteRecursively(); devices = null }
+    fun remove() = synchronized(INSTALL_LOCK) { deleteTreeNoFollow(dir); devices = null }
+
+    private fun deleteTreeNoFollow(target: File) {
+        val p = target.toPath()
+        if (!java.nio.file.Files.exists(p, java.nio.file.LinkOption.NOFOLLOW_LINKS)) return
+        runCatching { ProcessBuilder("/system/bin/rm", "-rf", target.path).start().waitFor() }
+            .onFailure { target.deleteRecursively() }
+    }
 
     // --- running ----------------------------------------------------------------------------
 
@@ -230,6 +252,8 @@ class LlamaRuntime(context: Context) {
 
     companion object {
         private const val REPO = "sudiptacmd/homedroid"
+        private const val MAX_RUNTIME_BYTES = 400L shl 20
+        private val INSTALL_LOCK = Any()
 
         /**
          * argv that runs [program] from [dir] through the system linker, with the runtime's

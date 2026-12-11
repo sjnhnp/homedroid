@@ -77,8 +77,8 @@ class Alpine(private val ctx: Context, private val paths: Paths) {
      * env would mistake for another NAME=VALUE pair.
      */
     fun shellPrefix(argv: List<String> = emptyList()): String {
-        val env = processEnv().entries.joinToString(" ") { "${it.key}=${it.value}" }
-        return "$env " + command(argv).joinToString(" ")
+        val env = processEnv().entries.joinToString(" ") { "${it.key}=${shellQuote(it.value)}" }
+        return "$env " + command(argv).joinToString(" ", transform = ::shellQuote)
     }
 
     /** Updates the startup file read by new Terminal and SSH sessions. */
@@ -95,23 +95,35 @@ class Alpine(private val ctx: Context, private val paths: Paths) {
             val arch = arch()
             val base = "https://dl-cdn.alpinelinux.org/alpine/v$BRANCH/releases/$arch/"
             val name = "alpine-minirootfs-$VERSION-$arch.tar.gz"
-            val tgz = File(paths.tmp, name)
-            log("Downloading Alpine $VERSION ($arch)…")
-            download(base + name, tgz)
-            val want = String(fetch(base + name + ".sha256")).trim().substringBefore(' ')
-            if (sha256(tgz) != want) {
-                tgz.delete()
-                throw IOException("Alpine download is corrupt (checksum mismatch)")
-            }
-            log("Unpacking…")
+            val want = MINIROOTFS_SHA256[arch] ?: throw IOException("no pinned Alpine checksum for $arch")
+            val tgz = File.createTempFile("alpine-minirootfs-", ".tar.gz", paths.tmp)
             val partial = File(paths.root, "alpine.partial")
-            removeTree(partial)
-            partial.mkdirs()
-            // Our own extractor: Android 10's tar fails on the (impossible) chown.
-            java.util.zip.GZIPInputStream(tgz.inputStream().buffered(), 64 * 1024).use { Tar(partial).extract(it) }
-            tgz.delete()
-            removeTree(root)
-            if (!partial.renameTo(root)) throw IOException("could not move Alpine into place")
+            try {
+                log("Downloading Alpine $VERSION ($arch)…")
+                download(base + name, tgz)
+                if (sha256(tgz) != want) {
+                    throw IOException("Alpine download is corrupt (checksum mismatch)")
+                }
+                log("Unpacking…")
+                removeTree(partial)
+                partial.mkdirs()
+                // Our own extractor: Android 10's tar fails on the (impossible) chown.
+                java.util.zip.GZIPInputStream(tgz.inputStream().buffered(), 64 * 1024).use { Tar(partial).extract(it) }
+                val old = File(paths.root, "alpine.old")
+                removeTree(old)
+                val hadRoot = root.exists()
+                if (hadRoot && !root.renameTo(old)) throw IOException("could not replace previous Alpine rootfs")
+                if (!partial.renameTo(root)) {
+                    if (hadRoot) old.renameTo(root)
+                    throw IOException("could not move Alpine into place")
+                }
+                removeTree(old)
+            } catch (t: Throwable) {
+                removeTree(partial)
+                throw t
+            } finally {
+                tgz.delete()
+            }
             log("Alpine $VERSION installed")
         }
         // Alpine's /media is the default media library, which shouldn't open on the empty mount
@@ -136,6 +148,9 @@ class Alpine(private val ctx: Context, private val paths: Paths) {
             AlpineTrustCore.isTlsTrustError(seen.toString())
         ) {
             stage++
+            // Only fall back to plaintext HTTP repositories if apk itself reported the TLS failure,
+            // never because a later curl/wget/uv call to an unrelated host failed TLS.
+            if (stage == 2 && !AlpineTrustCore.isApkMirrorTlsError(seen.toString())) break
             if (!repairTrust(stage, log)) continue
             seen.setLength(0)
             rc = runOnce(script, tee, env)
@@ -347,12 +362,22 @@ class Alpine(private val ctx: Context, private val paths: Paths) {
     // rm(1) rather than File.deleteRecursively(), which would follow the rootfs's absolute
     // symlinks out into the host filesystem.
     private fun removeTree(dir: File) {
-        if (dir.exists()) exec(listOf("/system/bin/rm", "-rf", dir.path))
+        if (java.nio.file.Files.exists(dir.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+            exec(listOf("/system/bin/rm", "-rf", dir.path))
+        }
     }
 
     companion object {
         private const val BRANCH = "3.24"
         private const val VERSION = "3.24.2"
+        private val MINIROOTFS_SHA256 = mapOf(
+            "aarch64" to "9bf70a7f18ea44094cbb5f70c58f9af129c8214745743db0e68e5502cc2ce773",
+            "armv7" to "5552f1ef2398cee46ef2cf733f8f1258f39a77ad065dfd47282fc0df9fe1976c",
+            "x86_64" to "c5ca053cfe1d85c5b96dff8b9bc57045f7f184a30ffb6b65776409ca90388677",
+        )
+        private val SAFE_SHELL_TOKEN = Regex("[A-Za-z0-9_./:=,@+-]+")
+        internal fun shellQuote(s: String): String =
+            if (SAFE_SHELL_TOKEN.matches(s)) s else "'" + s.replace("'", "'\\''") + "'"
 
         @Volatile
         private var cachedSeccomp: Boolean? = null
@@ -398,17 +423,24 @@ class Alpine(private val ctx: Context, private val paths: Paths) {
             "vmstat" to "nr_free_pages 0\npgpgin 0\npgpgout 0\npswpin 0\npswpout 0\n",
         )
 
-        private fun fetch(url: String): ByteArray = open(url).inputStream.use { it.readBytes() }
-
         private fun download(url: String, dest: File) {
-            open(url).inputStream.use { input -> dest.outputStream().use { input.copyTo(it) } }
+            val conn = open(url)
+            try {
+                conn.inputStream.use { input -> dest.outputStream().use { input.copyTo(it) } }
+            } finally {
+                conn.disconnect()
+            }
         }
 
         private fun open(url: String): HttpURLConnection =
             (URL(url).openConnection() as HttpURLConnection).apply {
                 connectTimeout = 15_000
                 readTimeout = 60_000
-                if (responseCode != 200) throw IOException("$url: HTTP $responseCode")
+                if (responseCode != 200) {
+                    val code = responseCode
+                    disconnect()
+                    throw IOException("$url: HTTP $code")
+                }
             }
 
         private fun sha256(file: File): String {

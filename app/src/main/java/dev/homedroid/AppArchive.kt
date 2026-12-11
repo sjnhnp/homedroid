@@ -27,6 +27,8 @@ object AppArchive {
     class Root(val name: String, val dir: File, val skip: File? = null)
 
     private val MAGIC = "HDMOVE1\n".toByteArray()
+    private const val MAX_ENTRIES = 500_000
+    private const val DEFAULT_MAX_BYTES = 32L shl 30
 
     /** Bytes of regular files under [roots]. */
     fun size(roots: List<Root>): Long {
@@ -72,7 +74,7 @@ object AppArchive {
      * that would land outside their root (through "..", or a link in the way), fail the whole read.
      * Returns the bytes of file content written.
      */
-    fun read(roots: List<Root>, input: InputStream, progress: (Long) -> Unit = {}): Long {
+    fun read(roots: List<Root>, input: InputStream, maxBytes: Long = DEFAULT_MAX_BYTES, progress: (Long) -> Unit = {}): Long {
         val data = DataInputStream(input.buffered(1 shl 16))
         val magic = ByteArray(MAGIC.size).also(data::readFully)
         if (!magic.contentEquals(MAGIC)) throw IOException("not an app archive")
@@ -80,21 +82,24 @@ object AppArchive {
         val dirTimes = mutableListOf<Pair<File, Long>>()
         val buf = ByteArray(1 shl 16)
         var written = 0L
+        var entries = 0
         while (true) {
             val type = data.readUnsignedByte().toChar()
             if (type == 'E') break
+            if (++entries > MAX_ENTRIES) throw IOException("archive has too many entries")
             val name = data.readUTF()
-            val target = resolve(byName, name)
+            val (root, target, isRoot) = resolve(byName, name)
             when (type) {
                 'D' -> {
                     val mode = data.readInt(); val time = data.readLong()
+                    if (Files.isSymbolicLink(target.toPath())) throw IOException("archive writes directory over a link")
                     if (!target.isDirectory && !target.mkdirs()) throw IOException("could not create ${target.name}")
                     setMode(target, mode)
                     dirTimes += target to time
                 }
                 'F' -> {
                     val mode = data.readInt(); val time = data.readLong(); val size = data.readLong()
-                    if (size < 0) throw IOException("bad size")
+                    if (size < 0 || size > maxBytes - written) throw IOException("bad size")
                     target.parentFile!!.mkdirs()
                     Files.deleteIfExists(target.toPath())
                     target.outputStream().use { out ->
@@ -112,7 +117,9 @@ object AppArchive {
                     progress(written)
                 }
                 'L' -> {
+                    if (isRoot) throw IOException("archive cannot replace root ${root.name} with a link")
                     val link = data.readUTF()
+                    if (link.isEmpty() || '\u0000' in link) throw IOException("bad link target")
                     target.parentFile!!.mkdirs()
                     Files.deleteIfExists(target.toPath())
                     Files.createSymbolicLink(target.toPath(), File(link).toPath())
@@ -121,7 +128,9 @@ object AppArchive {
             }
         }
         // Folders last: writing their contents changed their times.
-        for ((dir, time) in dirTimes.asReversed()) dir.setLastModified(time)
+        for ((dir, time) in dirTimes.asReversed()) {
+            if (!Files.isSymbolicLink(dir.toPath())) dir.setLastModified(time)
+        }
         return written
     }
 
@@ -154,8 +163,10 @@ object AppArchive {
         return if (rel.isEmpty()) root.name else "${root.name}/$rel"
     }
 
+    private data class Resolved(val root: Root, val target: File, val isRoot: Boolean)
+
     /** Where entry [name] goes; only inside its root, and never through a symlink. */
-    private fun resolve(roots: Map<String, Root>, name: String): File {
+    private fun resolve(roots: Map<String, Root>, name: String): Resolved {
         val parts = name.split('/')
         if (parts.any { it.isEmpty() || it == "." || it == ".." || '\u0000' in it }) throw IOException("bad path in archive")
         val root = roots[parts[0]] ?: throw IOException("unexpected data in archive: ${parts[0]}")
@@ -164,7 +175,7 @@ object AppArchive {
             if (Files.isSymbolicLink(f.toPath())) throw IOException("archive writes through a link")
             f = File(f, part)
         }
-        return f
+        return Resolved(root, f, parts.size == 1)
     }
 
     private fun mode(p: Path): Int = try {

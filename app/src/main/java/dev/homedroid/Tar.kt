@@ -23,6 +23,10 @@ class Tar(private val root: File, private val oci: Boolean = false) {
 
     fun extract(input: InputStream) {
         root.mkdirs()
+        if (!isDir(File(rootPath))) throw IOException("extraction root is not a directory")
+        added.clear()
+        var entries = 0
+        var totalBytes = 0L
         val header = ByteArray(BLOCK)
         var longName: String? = null
         var longLink: String? = null
@@ -53,14 +57,31 @@ class Tar(private val root: File, private val oci: Boolean = false) {
                 skip(input, size)
                 continue
             }
+            if (rel.isEmpty()) {
+                if (type == '5' && isDir(File(rootPath))) chmod(File(rootPath), mode or 0x1c0)
+                else skip(input, size)
+                continue
+            }
             val base = rel.substringAfterLast('/')
             if (oci && base.startsWith(WHITEOUT)) {
                 skip(input, size)
                 val dir = rel.substringBeforeLast('/', "")
-                if (base == OPAQUE) clearDir(dir) else delete(join(dir, base.removePrefix(WHITEOUT)))
+                if (base == OPAQUE) {
+                    clearDir(dir)
+                } else {
+                    val whTarget = base.removePrefix(WHITEOUT)
+                    if (whTarget.isNotEmpty() && whTarget != "." && whTarget != "..") {
+                        delete(join(dir, whTarget))
+                    }
+                }
                 continue
             }
+            if (++entries > MAX_ENTRIES) throw IOException("tar archive has too many entries")
             val target = resolve(rel, followLast = false)
+            if (target.path == rootPath) {
+                skip(input, size)
+                continue
+            }
             added += rel
             when (type) {
                 '5' -> {
@@ -88,6 +109,8 @@ class Tar(private val root: File, private val oci: Boolean = false) {
                     chmod(target, mode)
                 }
                 '0', '\u0000', '7' -> {
+                    if (size > MAX_BYTES - totalBytes) throw IOException("tar archive exceeds size limit")
+                    totalBytes += size
                     deleteHost(target)
                     target.parentFile?.mkdirs()
                     target.outputStream().use { out -> copy(input, out, size) }
@@ -141,6 +164,7 @@ class Tar(private val root: File, private val oci: Boolean = false) {
 
     /** Deletes a file or tree without following symlinks. */
     private fun deleteHost(f: File) {
+        if (f.path == rootPath) throw IOException("refusing to delete extraction root")
         val st = try {
             Os.lstat(f.path)
         } catch (_: ErrnoException) {
@@ -170,6 +194,8 @@ class Tar(private val root: File, private val oci: Boolean = false) {
         private const val BLOCK = 512
         private const val WHITEOUT = ".wh."
         private const val OPAQUE = ".wh..wh..opq"
+        private const val MAX_BYTES = 8L shl 30
+        private const val MAX_ENTRIES = 500_000
 
         /** Archive path without leading "./" or "/", or null if it would climb out of the root. */
         private fun normalize(path: String): String? {
@@ -196,7 +222,10 @@ class Tar(private val root: File, private val oci: Boolean = false) {
             // GNU base-256 encoding for large values.
             if (b[off].toInt() and 0x80 != 0) {
                 var v = 0L
-                for (i in off + 1 until off + len) v = (v shl 8) or (b[i].toLong() and 0xff)
+                for (i in off + 1 until off + len) {
+                    if (v > (Long.MAX_VALUE ushr 8)) throw IOException("tar size overflow")
+                    v = (v shl 8) or (b[i].toLong() and 0xff)
+                }
                 return v
             }
             val s = string(b, off, len).trim()

@@ -21,9 +21,9 @@ function Apply-Patch([string]$file, [string]$what) {
 New-Item -ItemType Directory -Force -Path $work | Out-Null
 $sources = @(
     @{ Name='sshd'; Dir="$projectRoot/native/sshd"; Package='.'; Tags=''; Flags='' },
-    @{ Name='caddy'; Repo='https://github.com/caddyserver/caddy.git'; Tag='v2.11.4'; Package='./cmd/caddy'; Tags=''; Flags='' },
-    @{ Name='cloudflared'; Repo='https://github.com/cloudflare/cloudflared.git'; Tag='2026.9.3'; Package='./cmd/cloudflared'; Tags=''; Flags='-X main.Version=2026.9.3' },
-    @{ Name='tailscaled'; Repo='https://github.com/tailscale/tailscale.git'; Tag='v1.102.5'; Package='./cmd/tailscaled';
+    @{ Name='caddy'; Repo='https://github.com/caddyserver/caddy.git'; Tag='v2.11.4'; Commit='e2eee6a7fce366321294c9c2a79f3146891dcbdf'; Package='./cmd/caddy'; Tags=''; Flags='' },
+    @{ Name='cloudflared'; Repo='https://github.com/cloudflare/cloudflared.git'; Tag='2026.9.3'; Commit='96d39adbc812dc7363834bda908970c1a2560a72'; Package='./cmd/cloudflared'; Tags=''; Flags='-X main.Version=2026.9.3' },
+    @{ Name='tailscaled'; Repo='https://github.com/tailscale/tailscale.git'; Tag='v1.102.5'; Commit='5fb2a81b065b0a0bbbfc67ab20a0d9c6a1108115'; Package='./cmd/tailscaled';
        Tags='ts_include_cli,ts_omit_aws,ts_omit_bird,ts_omit_tap,ts_omit_kube,ts_omit_completion,ts_omit_ssh,ts_omit_wakeonlan,ts_omit_capture,ts_omit_relayserver,ts_omit_systray,ts_omit_taildrop,ts_omit_tpm,ts_omit_desktop_sessions';
        Flags='-X tailscale.com/version.longStamp=1.102.5 -X tailscale.com/version.shortStamp=1.102.5' }
 )
@@ -39,6 +39,8 @@ foreach ($src in $sources) {
             git -C $src.Dir clean -fd | Out-Null
             if ($LASTEXITCODE -ne 0) { throw "Could not clean $($src.Name)" }
         }
+        $got = (git -C $src.Dir rev-parse HEAD).Trim()
+        if ($src.Commit -and $got -ne $src.Commit) { throw "Commit mismatch for $($src.Name) ($($src.Tag)): expected $($src.Commit), got $got" }
     }
     Push-Location $src.Dir
     try {
@@ -55,9 +57,9 @@ foreach ($src in $sources) {
         }
         foreach ($abi in $Abis) {
             $triple = switch ($abi) {
-                'arm64-v8a' { $env:GOARCH='arm64'; 'aarch64-linux-android28' }
-                'armeabi-v7a' { $env:GOARCH='arm'; $env:GOARM='7'; 'armv7a-linux-androideabi28' }
-                'x86_64' { $env:GOARCH='amd64'; 'x86_64-linux-android28' }
+                'arm64-v8a' { $env:GOARCH='arm64'; 'aarch64-linux-android26' }
+                'armeabi-v7a' { $env:GOARCH='arm'; $env:GOARM='7'; 'armv7a-linux-androideabi26' }
+                'x86_64' { $env:GOARCH='amd64'; 'x86_64-linux-android26' }
                 default { throw "Unsupported ABI: $abi" }
             }
             $env:GOOS='android'; $env:CGO_ENABLED='1'

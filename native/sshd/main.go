@@ -58,7 +58,9 @@ func main() {
 	}
 	log.Printf("listening on %s, host key %s", ln.Addr(), ssh.FingerprintSHA256(signer.PublicKey()))
 	if *termAddr != "" {
-		go serveTerminal(*termAddr, os.Getenv("HOMEDROID_TERMINAL_TOKEN"))
+		termToken := os.Getenv("HOMEDROID_TERMINAL_TOKEN")
+		os.Unsetenv("HOMEDROID_TERMINAL_TOKEN")
+		go serveTerminal(*termAddr, termToken)
 	}
 	connections := make(chan struct{}, 64)
 	for {
@@ -105,10 +107,14 @@ func checkKey(meta ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error
 		return nil, err
 	}
 	want := key.Marshal()
-	for len(data) > 0 {
-		pk, comment, _, rest, err := ssh.ParseAuthorizedKey(data)
+	for _, line := range bytes.Split(data, []byte("\n")) {
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) == 0 || trimmed[0] == '#' {
+			continue
+		}
+		pk, comment, _, _, err := ssh.ParseAuthorizedKey(trimmed)
 		if err != nil {
-			break
+			continue
 		}
 		if bytes.Equal(pk.Marshal(), want) {
 			// Remembered for the session log: the key's name, or its fingerprint.
@@ -118,7 +124,6 @@ func checkKey(meta ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error
 			}
 			return &ssh.Permissions{Extensions: map[string]string{"key": name}}, nil
 		}
-		data = rest
 	}
 	return nil, fmt.Errorf("key not authorized for %q", meta.User())
 }
@@ -146,13 +151,21 @@ func serveConn(c net.Conn, cfg *ssh.ServerConfig) {
 		s.finish()
 	}()
 	go ssh.DiscardRequests(reqs) // remote forwarding (ssh -R) is not supported
+	sem := make(chan struct{}, 32)
 	for nc := range chans {
+		select {
+		case sem <- struct{}{}:
+		default:
+			nc.Reject(ssh.ResourceShortage, "too many open channels")
+			continue
+		}
 		switch nc.ChannelType() {
 		case "session":
-			go handleSession(nc, s)
+			go func(ch ssh.NewChannel) { defer func() { <-sem }(); handleSession(ch, s) }(nc)
 		case "direct-tcpip":
-			go handleForward(nc, s)
+			go func(ch ssh.NewChannel) { defer func() { <-sem }(); handleForward(ch, s) }(nc)
 		default:
+			<-sem
 			nc.Reject(ssh.UnknownChannelType, "unsupported channel type")
 		}
 	}
@@ -172,7 +185,7 @@ func handleForward(nc ssh.NewChannel, s *session) {
 	}
 	target := net.JoinHostPort(req.Host, strconv.Itoa(int(req.Port)))
 	s.forward(target)
-	dst, err := net.Dial("tcp", target)
+	dst, err := net.DialTimeout("tcp", target, 10*time.Second)
 	if err != nil {
 		nc.Reject(ssh.ConnectionFailed, err.Error())
 		return
@@ -211,13 +224,14 @@ func handleSession(nc ssh.NewChannel, s *session) {
 	var size *pty.Winsize
 	var tty *os.File
 	var shellCmd *exec.Cmd
+	var shellDone chan struct{}
 	started := false
 	// The channel is gone (client quit or the connection dropped): hang up a terminal session,
 	// like closing a terminal window. Input EOF alone doesn't count: `ssh -tt host < script`
 	// sends it long before the script is done.
 	defer func() {
 		if tty != nil {
-			hangup(shellCmd)
+			hangup(shellCmd, shellDone)
 		}
 	}()
 
@@ -276,7 +290,8 @@ func handleSession(nc ssh.NewChannel, s *session) {
 			if req.WantReply {
 				req.Reply(true, nil)
 			}
-			tty, shellCmd = run(ch, cmd, size), cmd
+			tty, shellDone = run(ch, cmd, size)
+			shellCmd = cmd
 			continue
 		case "subsystem":
 			var sub struct{ Name string }
@@ -292,15 +307,18 @@ func handleSession(nc ssh.NewChannel, s *session) {
 	}
 }
 
-// run starts cmd wired to ch and returns the PTY master, if one was requested.
-func run(ch ssh.Channel, cmd *exec.Cmd, size *pty.Winsize) *os.File {
+// run starts cmd wired to ch and returns the PTY master (if requested) and a channel closed after Wait.
+func run(ch ssh.Channel, cmd *exec.Cmd, size *pty.Winsize) (*os.File, chan struct{}) {
+	done := make(chan struct{})
 	if size != nil {
 		tty, err := pty.StartWithSize(cmd, size)
 		if err != nil {
+			close(done)
 			fail(ch, err)
-			return nil
+			return nil, done
 		}
 		go func() {
+			defer close(done)
 			go io.Copy(tty, ch)
 			out := make(chan struct{})
 			go func() {
@@ -316,7 +334,7 @@ func run(ch ssh.Channel, cmd *exec.Cmd, size *pty.Winsize) *os.File {
 			tty.Close()
 			exit(ch, cmd)
 		}()
-		return tty
+		return tty, done
 	}
 
 	cmd.Stdout, cmd.Stderr = ch, ch.Stderr()
@@ -325,33 +343,37 @@ func run(ch ssh.Channel, cmd *exec.Cmd, size *pty.Winsize) *os.File {
 		err = cmd.Start()
 	}
 	if err != nil {
+		close(done)
 		fail(ch, err)
-		return nil
+		return nil, done
 	}
 	go func() {
 		io.Copy(stdin, ch)
 		stdin.Close()
 	}()
 	go func() {
+		defer close(done)
 		cmd.Wait()
 		exit(ch, cmd)
 	}()
-	return nil
+	return nil, done
 }
 
 // hangup sends SIGHUP to cmd's process group (its session, as the PTY made it a session
 // leader) and, if something is still running a few seconds later, SIGKILL.
-func hangup(cmd *exec.Cmd) {
-	if cmd.Process == nil {
+func hangup(cmd *exec.Cmd, done <-chan struct{}) {
+	if cmd == nil || cmd.Process == nil {
 		return
 	}
 	pid := cmd.Process.Pid
 	syscall.Kill(-pid, syscall.SIGHUP)
-	time.AfterFunc(3*time.Second, func() {
-		if cmd.ProcessState == nil {
+	go func() {
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
 			syscall.Kill(-pid, syscall.SIGKILL)
 		}
-	})
+	}()
 }
 
 func serveSFTP(ch ssh.Channel) {

@@ -23,6 +23,12 @@ object AlpineTrustCore {
     /** True when [output] (apk, wget or curl) shows a TLS certificate trust failure. */
     fun isTlsTrustError(output: String): Boolean = TLS_ERROR.any { it.containsMatchIn(output) }
 
+    /** True when the TLS failure explicitly came from fetching an Alpine APK mirror/index. */
+    fun isApkMirrorTlsError(output: String): Boolean =
+        output.lineSequence().any { line ->
+            ("APKINDEX" in line || "alpinelinux.org" in line || "apk" in line.lowercase()) && isTlsTrustError(line)
+        }
+
     private val PEM = Regex("-----BEGIN CERTIFICATE-----(.*?)-----END CERTIFICATE-----", RegexOption.DOT_MATCHES_ALL)
 
     /** The certificates inside [text]. Android's cacerts files hold a PEM block plus a text dump. */

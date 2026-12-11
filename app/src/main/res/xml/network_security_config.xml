@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- Allow cleartext for local loopback (127.0.0.1) and user-configured LAN services,
+         while forbidding cleartext downgrade on public release, package and OCI registry hosts. -->
+    <base-config cleartextTrafficPermitted="true" />
+    <domain-config cleartextTrafficPermitted="false">
+        <domain includeSubdomains="true">github.com</domain>
+        <domain includeSubdomains="true">githubusercontent.com</domain>
+        <domain includeSubdomains="true">alpinelinux.org</domain>
+        <domain includeSubdomains="true">pypi.org</domain>
+        <domain includeSubdomains="true">ghcr.io</domain>
+        <domain includeSubdomains="true">docker.io</domain>
+        <domain includeSubdomains="true">docker.com</domain>
+        <domain includeSubdomains="true">papermc.io</domain>
+        <domain includeSubdomains="true">home-assistant.io</domain>
+    </domain-config>
+</network-security-config>

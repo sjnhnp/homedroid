@@ -24,7 +24,7 @@ object AppUpdatesCore {
     private val DIST_INFO_DIR = Regex("""^(.+?)-(\d.*)$""")
     private val PEP503_SEP = Regex("""[-_.]+""")
     private val CLAUSE_OP = Regex("""^(~=|===|==|!=|<=|>=|<|>)\s*(.+)$""")
-    private val VERSION_PARTS = Regex("""^(?:\d+!)?(\d+(?:\.\d+)*)(?:[-_.]?(a|alpha|b|beta|rc)(\d*))?(?:[-_.]?dev(\d*))?(?:[-_.]?post(\d*))?(?:\+.*)?$""")
+    private val VERSION_PARTS = Regex("""^(?:(\d+)!)?(\d+(?:\.\d+)*)(?:[-_.]?(a|alpha|b|beta|rc)(\d*))?(?:[-_.]?post(\d*))?(?:[-_.]?(dev)(\d*))?(?:\+.*)?$""")
 
     data class UpdateInfo(
         val status: String,
@@ -202,54 +202,70 @@ object AppUpdatesCore {
     }
 
     private data class ParsedVersion(
+        val epoch: Int,
         val release: List<Int>,
-        val stage: Int, // -1 = dev, 0 = a, 1 = b, 2 = rc, 3 = final, 4 = post
+        val preStage: Int, // -1 = final-dev (no pre, has dev), 0 = a, 1 = b, 2 = rc, 3 = final/post
         val preNum: Int,
-        val devNum: Int,
+        val postRank: Int, // 0 = no post, 1 = has post
         val postNum: Int,
+        val devRank: Int, // 0 = has dev (sorts BEFORE non-dev), 1 = no dev
+        val devNum: Int,
     ) : Comparable<ParsedVersion> {
         override fun compareTo(other: ParsedVersion): Int {
+            epoch.compareTo(other.epoch).let { if (it != 0) return it }
             val n = maxOf(release.size, other.release.size)
             for (i in 0 until n) {
-                val d = release.getOrElse(i) { 0 } - other.release.getOrElse(i) { 0 }
-                if (d != 0) return d
+                release.getOrElse(i) { 0 }.compareTo(other.release.getOrElse(i) { 0 }).let { if (it != 0) return it }
             }
-            if (stage != other.stage) return stage - other.stage
-            if (preNum != other.preNum) return preNum - other.preNum
-            if (postNum != other.postNum) return postNum - other.postNum
-            return devNum - other.devNum
+            preStage.compareTo(other.preStage).let { if (it != 0) return it }
+            preNum.compareTo(other.preNum).let { if (it != 0) return it }
+            postRank.compareTo(other.postRank).let { if (it != 0) return it }
+            postNum.compareTo(other.postNum).let { if (it != 0) return it }
+            devRank.compareTo(other.devRank).let { if (it != 0) return it }
+            return devNum.compareTo(other.devNum)
         }
+
+        val isPre: Boolean get() = preStage < 3 || devRank == 0
     }
 
     private fun parseVersion(raw: String): ParsedVersion? {
         val s = raw.trim().lowercase()
         val m = VERSION_PARTS.matchEntire(s) ?: return null
-        val release = m.groupValues[1].split('.').map { it.toIntOrNull() ?: 0 }
-        val preTag = m.groupValues[2]
-        val preNum = m.groupValues[3].toIntOrNull() ?: 0
-        val hasDev = m.groupValues[4].isNotEmpty() || ".dev" in s
-        val devNum = m.groupValues[4].toIntOrNull() ?: 0
-        val hasPost = m.groupValues[5].isNotEmpty() || ".post" in s
+        val epoch = m.groupValues[1].toIntOrNull() ?: 0
+        val release = m.groupValues[2].split('.').map { it.toIntOrNull() ?: 0 }
+        val preTag = m.groupValues[3]
+        val preNum = m.groupValues[4].toIntOrNull() ?: 0
+        val hasPost = m.groupValues[5].isNotEmpty() || Regex("[-_.]?post\\d*").containsMatchIn(s)
         val postNum = m.groupValues[5].toIntOrNull() ?: 0
-        val stage = when {
+        val hasDev = m.groupValues[6].isNotEmpty()
+        val devNum = m.groupValues[7].toIntOrNull() ?: 0
+        val preStage = when {
             preTag == "a" || preTag == "alpha" -> 0
             preTag == "b" || preTag == "beta" -> 1
             preTag == "rc" -> 2
-            hasDev -> -1
-            hasPost -> 4
+            hasDev && !hasPost -> -1
             else -> 3
         }
-        return ParsedVersion(release, stage, preNum, devNum, postNum)
+        return ParsedVersion(
+            epoch = epoch,
+            release = release,
+            preStage = preStage,
+            preNum = preNum,
+            postRank = if (hasPost) 1 else 0,
+            postNum = postNum,
+            devRank = if (hasDev) 0 else 1,
+            devNum = devNum,
+        )
     }
 
     fun parseNumericVersion(v: String): List<Int> {
         val m = VERSION_PARTS.matchEntire(v.trim().lowercase()) ?: return v.trim().split('.').mapNotNull { it.takeWhile(Char::isDigit).toIntOrNull() }
-        return m.groupValues[1].split('.').map { it.toIntOrNull() ?: 0 }
+        return m.groupValues[2].split('.').map { it.toIntOrNull() ?: 0 }
     }
 
     fun isPreRelease(v: String): Boolean {
         val p = parseVersion(v) ?: return false
-        return p.stage < 3
+        return p.isPre
     }
 
     fun comparePypiVersion(a: String, b: String): Int {
@@ -310,18 +326,27 @@ object AppUpdatesCore {
         allowPre: Boolean = false,
     ): String? {
         val root = JSONObject(pypiJson)
+        val releases = root.optJSONObject("releases")
         val info = root.optJSONObject("info")
         if (info != null && !info.optBoolean("yanked")) {
             val infoVer = info.optString("version")
             val infoReq = info.optString("requires_python").ifEmpty { null }
+            val releaseFiles = releases?.optJSONArray(infoVer)
+            val filesOk = releaseFiles == null || (0 until releaseFiles.length()).any { i ->
+                val f = releaseFiles.optJSONObject(i) ?: return@any false
+                if (f.optBoolean("yanked")) return@any false
+                val req = f.optString("requires_python").ifEmpty { null }
+                installedPython == null || pythonSatisfies(installedPython, req)
+            }
             if (infoVer.isNotEmpty() &&
                 (allowPre || !isPreRelease(infoVer)) &&
-                (installedPython == null || pythonSatisfies(installedPython, infoReq))
+                (installedPython == null || pythonSatisfies(installedPython, infoReq)) &&
+                filesOk
             ) {
                 return infoVer
             }
         }
-        val releases = root.optJSONObject("releases") ?: return null
+        if (releases == null) return null
         var best: String? = null
         val keys = releases.keys()
         while (keys.hasNext()) {

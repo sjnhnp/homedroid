@@ -31,6 +31,8 @@ object Updater {
     private const val CHANNEL = "updates"
     private const val NOTIFICATION_ID = 2
     private const val CHECK_EVERY_MS = 6 * 3600_000L
+    private const val MAX_APK_BYTES = 512L shl 20
+    private val CHECK_LOCK = Any()
 
     /** idle, downloading, installing (handed to Android), confirm (waiting on the phone), failed. */
     @Volatile var state = "idle"; private set
@@ -66,12 +68,17 @@ object Updater {
     }
 
     /** Reads the newest release from GitHub and picks the APK for this phone. */
-    private fun check(ctx: Context) {
+    private fun check(ctx: Context) = synchronized(CHECK_LOCK) {
         checkedAt = System.currentTimeMillis()
         try {
             // Not /releases/latest: GitHub leaves pre-releases out of it, and every beta is one.
             val conn = open("https://api.github.com/repos/$REPO/releases?per_page=20", ctx)
-            val rel = newest(JSONArray(conn.inputStream.use { it.readBytes().toString(Charsets.UTF_8) }))
+            val body = try {
+                conn.inputStream.use { it.readBytes().toString(Charsets.UTF_8) }
+            } finally {
+                conn.disconnect()
+            }
+            val rel = newest(JSONArray(body))
                 ?: throw IOException("no release with an APK yet")
             val assets = rel.getJSONArray("assets")
             val apks = (0 until assets.length()).map { assets.getJSONObject(it) }.filter { it.getString("name").endsWith(".apk") }
@@ -100,44 +107,52 @@ object Updater {
         val url = latest?.optString("apk")?.takeIf { it.startsWith("https://") } ?: return "No APK in the latest release"
         return startJob(ctx) { apk ->
             val conn = open(url, ctx)
-            total = conn.contentLengthLong.coerceAtLeast(0)
-            conn.inputStream.use { input ->
-                apk.outputStream().use { out ->
-                    val buf = ByteArray(1 shl 16)
-                    while (true) {
-                        val n = input.read(buf)
-                        if (n < 0) break
-                        out.write(buf, 0, n)
-                        done += n
+            try {
+                val len = conn.contentLengthLong
+                if (len > MAX_APK_BYTES) throw IOException("APK exceeds ${MAX_APK_BYTES shr 20} MB limit")
+                total = len.coerceAtLeast(0)
+                conn.inputStream.use { input ->
+                    apk.outputStream().use { out ->
+                        val buf = ByteArray(1 shl 16)
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n < 0) break
+                            if (done + n > MAX_APK_BYTES) throw IOException("APK exceeds ${MAX_APK_BYTES shr 20} MB limit")
+                            out.write(buf, 0, n)
+                            done += n
+                        }
                     }
                 }
+            } finally {
+                conn.disconnect()
             }
         }
     }
 
     /** Installs an APK uploaded from the browser. */
     fun installUpload(ctx: Context, r: Request): String? {
-        if (r.length <= 0 || r.length > 512L shl 20) return "Upload an APK of up to 512 MB"
-        total = r.length
-        return startJob(ctx, async = false) { apk ->
+        if (r.length <= 0 || r.length > MAX_APK_BYTES) return "Upload an APK of up to 512 MB"
+        return startJob(ctx, async = false, expectedTotal = r.length) { apk ->
             apk.outputStream().use { if (!r.bodyTo(it)) throw IOException("upload interrupted") }
             done = r.length
         }
     }
 
-    private fun startJob(ctx: Context, async: Boolean = true, fetch: (File) -> Unit): String? {
+    private fun startJob(ctx: Context, async: Boolean = true, expectedTotal: Long = 0L, fetch: (File) -> Unit): String? {
         synchronized(this) {
             if (busy) return "An update is already in progress"
-            state = "downloading"; error = null; done = 0
+            state = "downloading"; error = null; done = 0; total = expectedTotal
         }
         val work = {
+            val apk = File(ctx.cacheDir, "update.apk").also { it.delete() }
             try {
-                val apk = File(ctx.cacheDir, "update.apk").also { it.delete() }
                 fetch(apk)
                 state = "installing"
                 install(ctx, apk)
             } catch (e: Exception) {
                 fail(e.message ?: e.toString())
+            } finally {
+                apk.delete()
             }
         }
         if (async) Thread(work, "updater").apply { isDaemon = true; start() } else work()
@@ -167,7 +182,7 @@ object Updater {
         @Suppress("DEPRECATION")
         val ours = (if (Build.VERSION.SDK_INT >= 28) mine.signingInfo?.apkContentsSigners else mine.signatures)
             .orEmpty().map { it.toCharsString() }.toSet()
-        if (theirs != ours) throw IOException("That APK is signed with a different key (a debug build?), so it can't update this install")
+        if (ours.isEmpty() || theirs != ours) throw IOException("That APK is signed with a different key (a debug build?), so it can't update this install")
 
         val installer = pm.packageInstaller
         val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL).apply {
@@ -207,7 +222,11 @@ object Updater {
         conn.readTimeout = 30_000
         conn.setRequestProperty("User-Agent", "Homedroid/${installed(ctx).versionName}")
         conn.setRequestProperty("Accept", if ("api.github.com" in url) "application/vnd.github+json" else "application/octet-stream")
-        if (conn.responseCode != 200) throw IOException("${conn.responseCode} from ${URL(url).host}")
+        if (conn.responseCode != 200) {
+            val code = conn.responseCode
+            conn.disconnect()
+            throw IOException("$code from ${URL(url).host}")
+        }
         return conn
     }
 
@@ -222,15 +241,33 @@ object Updater {
                 if (best == null || newer(r.getString("tag_name").removePrefix("v"), best.getString("tag_name").removePrefix("v"))) r else best
             }
 
-    /** "0.8.10" > "0.8.9"; a pre-release suffix only breaks ties. */
+    /** "0.8.10" > "0.8.9"; pre-release suffixes compare segment-by-segment per SemVer. */
     fun newer(a: String, b: String): Boolean {
         fun parts(v: String) = v.substringBefore('-').split('.').map { it.toIntOrNull() ?: 0 }
         val (x, y) = parts(a) to parts(b)
         for (i in 0 until maxOf(x.size, y.size)) {
-            val d = x.getOrElse(i) { 0 } - y.getOrElse(i) { 0 }
+            val d = x.getOrElse(i) { 0 }.compareTo(y.getOrElse(i) { 0 })
             if (d != 0) return d > 0
         }
-        return '-' in b && '-' !in a
+        val preA = a.substringAfter('-', "")
+        val preB = b.substringAfter('-', "")
+        if (preA.isEmpty() && preB.isEmpty()) return false
+        if (preA.isEmpty()) return true
+        if (preB.isEmpty()) return false
+        val segA = preA.split('.')
+        val segB = preB.split('.')
+        for (i in 0 until minOf(segA.size, segB.size)) {
+            val sa = segA[i]; val sb = segB[i]
+            val na = sa.toLongOrNull(); val nb = sb.toLongOrNull()
+            val cmp = when {
+                na != null && nb != null -> na.compareTo(nb)
+                na != null -> -1
+                nb != null -> 1
+                else -> sa.compareTo(sb)
+            }
+            if (cmp != 0) return cmp > 0
+        }
+        return segA.size > segB.size
     }
 
     /** Result of a PackageInstaller session. */

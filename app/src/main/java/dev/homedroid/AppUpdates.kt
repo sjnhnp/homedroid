@@ -20,7 +20,10 @@ object AppUpdates {
     private val onlineCache = ConcurrentHashMap<String, AppUpdatesCore.UpdateInfo>()
     @Volatile var checking = false; private set
     @Volatile private var lastNetworkCheckMs = 0L
+    @Volatile private var generation = 0L
+    @Volatile private var recheckRequested = false
     @Volatile private var mediaStackTargets: Map<Pair<String, String>, AppUpdatesCore.MediaStackTarget>? = null
+    internal val APK_LOCK = Any()
 
     fun statusFor(ctx: Context, apps: Apps, alpine: Alpine, app: AppDef): AppUpdatesCore.UpdateInfo? {
         if (!apps.isInstalled(app)) return null
@@ -50,6 +53,7 @@ object AppUpdates {
 
     fun invalidate(appId: String? = null) {
         synchronized(this) {
+            generation++
             if (appId == null) onlineCache.clear() else onlineCache.remove(appId)
             lastNetworkCheckMs = 0L
         }
@@ -64,13 +68,19 @@ object AppUpdates {
         if (onlineInstalled.isEmpty() || Jobs.running) return false
 
         val previous = HashMap<String, AppUpdatesCore.UpdateInfo?>()
+        val runGen: Long
         synchronized(this) {
-            if (checking) return true
+            if (checking) {
+                if (force) recheckRequested = true
+                return true
+            }
             if (Jobs.running) return false
             val now = System.currentTimeMillis()
             val allCached = onlineInstalled.all { onlineCache.containsKey(it.id) }
             if (!force && allCached && now - lastNetworkCheckMs <= CHECK_EVERY_MS) return false
             checking = true
+            recheckRequested = false
+            runGen = generation
             val alpine = Alpine(appCtx, paths)
             val apkInstalled = if (onlineInstalled.any { it.update.kind == "apk" }) readApkInstalled(alpine) else emptyMap()
             for (app in onlineInstalled) {
@@ -92,36 +102,52 @@ object AppUpdates {
 
         Thread({
             var completed = false
+            var results: Map<String, AppUpdatesCore.UpdateInfo> = emptyMap()
             try {
-                completed = runOnlineChecks(appCtx, previous)
+                val r = runOnlineChecks(appCtx, previous)
+                completed = r.first
+                results = r.second
             } finally {
+                var runAgain = false
                 synchronized(this) {
+                    val stale = generation != runGen
+                    if (!stale) {
+                        for ((id, info) in results) onlineCache[id] = info
+                    }
                     for ((id, prev) in previous) {
                         if (onlineCache[id]?.status == AppUpdatesCore.STATUS_CHECKING) {
-                            if (prev != null) onlineCache[id] = prev else onlineCache.remove(id)
+                            if (stale) onlineCache.remove(id)
+                            else if (prev != null) onlineCache[id] = prev else onlineCache.remove(id)
                         }
                     }
-                    if (completed) lastNetworkCheckMs = System.currentTimeMillis() else lastNetworkCheckMs = 0L
+                    if (completed && !stale) lastNetworkCheckMs = System.currentTimeMillis() else lastNetworkCheckMs = 0L
                     checking = false
+                    runAgain = recheckRequested
+                    recheckRequested = false
                 }
+                if (runAgain) maybeCheckAsync(appCtx, force = true)
             }
         }, "app-update-check").apply { isDaemon = true; start() }
         return true
     }
 
-    private fun runOnlineChecks(ctx: Context, previous: Map<String, AppUpdatesCore.UpdateInfo?>): Boolean {
+    private fun runOnlineChecks(
+        ctx: Context,
+        previous: Map<String, AppUpdatesCore.UpdateInfo?>,
+    ): Pair<Boolean, Map<String, AppUpdatesCore.UpdateInfo>> {
         val paths = Paths(ctx)
         val apps = Apps(ctx, paths)
         val alpine = Alpine(ctx, paths)
         val installed = apps.installed()
         val nowSec = System.currentTimeMillis() / 1000
         var completed = true
+        val out = HashMap<String, AppUpdatesCore.UpdateInfo>()
 
         fun restore(appsToRestore: List<AppDef>) {
             completed = false
             for (app in appsToRestore) {
                 val prev = previous[app.id]
-                if (prev != null) onlineCache[app.id] = prev else onlineCache.remove(app.id)
+                if (prev != null) out[app.id] = prev
             }
         }
 
@@ -130,7 +156,7 @@ object AppUpdates {
             val apkInstalled = readApkInstalled(alpine)
             if (!alpine.installed) {
                 for (app in apkApps) {
-                    onlineCache[app.id] = AppUpdatesCore.UpdateInfo(
+                    out[app.id] = AppUpdatesCore.UpdateInfo(
                         status = AppUpdatesCore.STATUS_ERROR,
                         error = "Alpine is not installed",
                         checkedAt = nowSec,
@@ -141,19 +167,21 @@ object AppUpdates {
             } else {
                 val lines = mutableListOf<String>()
                 try {
-                    val rc = alpine.run("apk update && apk version -l '<'", lines::add)
+                    val rc = synchronized(APK_LOCK) {
+                        if (Jobs.running) -1 else alpine.run("apk update && apk version -l '<'", lines::add)
+                    }
                     if (rc == 0) {
                         val upgradable = AppUpdatesCore.parseApkUpgradable(lines.joinToString("\n"), apkInstalled)
                         for (app in apkApps) {
-                            onlineCache[app.id] = AppUpdatesCore.checkApk(app.update.packages, apkInstalled, upgradable, nowSec)
+                            out[app.id] = AppUpdatesCore.checkApk(app.update.packages, apkInstalled, upgradable, nowSec)
                         }
-                    } else if (Jobs.running) {
+                    } else if (rc == -1 || Jobs.running) {
                         restore(apkApps)
                     } else {
                         val reason = lines.lastOrNull { it.isNotBlank() }?.trim() ?: "apk update exited with $rc"
                         for (app in apkApps) {
                             val instVer = app.update.packages.firstOrNull()?.let { apkInstalled[it] }
-                            onlineCache[app.id] = AppUpdatesCore.UpdateInfo(
+                            out[app.id] = AppUpdatesCore.UpdateInfo(
                                 status = AppUpdatesCore.STATUS_ERROR,
                                 installedVersion = instVer,
                                 error = reason,
@@ -168,7 +196,7 @@ object AppUpdates {
                         val reason = e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName
                         for (app in apkApps) {
                             val instVer = app.update.packages.firstOrNull()?.let { apkInstalled[it] }
-                            onlineCache[app.id] = AppUpdatesCore.UpdateInfo(
+                            out[app.id] = AppUpdatesCore.UpdateInfo(
                                 status = AppUpdatesCore.STATUS_ERROR,
                                 installedVersion = instVer,
                                 error = reason,
@@ -189,7 +217,7 @@ object AppUpdates {
                 val (instVer, pyVer) = readPypiInstalled(alpine, app.update)
                 val pkg = app.update.packageName
                 if (pkg == null) {
-                    onlineCache[app.id] = AppUpdatesCore.UpdateInfo(AppUpdatesCore.STATUS_UNKNOWN, instVer, checkedAt = nowSec)
+                    out[app.id] = AppUpdatesCore.UpdateInfo(AppUpdatesCore.STATUS_UNKNOWN, instVer, checkedAt = nowSec)
                     continue
                 }
                 try {
@@ -202,13 +230,13 @@ object AppUpdates {
                     try {
                         if (conn.responseCode != 200) throw IOException("PyPI returned HTTP ${conn.responseCode}")
                         val body = conn.inputStream.use { it.readBytes().toString(Charsets.UTF_8) }
-                        onlineCache[app.id] = AppUpdatesCore.checkPypi(instVer, body, pyVer, nowSec)
+                        out[app.id] = AppUpdatesCore.checkPypi(instVer, body, pyVer, nowSec)
                     } finally {
                         conn.disconnect()
                     }
                 } catch (e: Exception) {
                     val reason = e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName
-                    onlineCache[app.id] = AppUpdatesCore.UpdateInfo(
+                    out[app.id] = AppUpdatesCore.UpdateInfo(
                         status = AppUpdatesCore.STATUS_ERROR,
                         installedVersion = instVer,
                         error = reason,
@@ -217,7 +245,7 @@ object AppUpdates {
                 }
             }
         }
-        return completed
+        return completed to out
     }
 
     private fun stampStatus(
