@@ -67,7 +67,8 @@ class MainActivity : MobileActivity() {
     private var standbySince = 0L
     private var standbyStep = -1L
     private var lastBattery = ""
-    @Volatile private var cachedIps: List<String>? = null
+    @Volatile private var cachedDashboardIp: String? = null
+    @Volatile private var hasCachedDashboardIp = false
     private var swallowGesture = false
 
     private val worker = Executors.newSingleThreadExecutor()
@@ -218,7 +219,8 @@ class MainActivity : MobileActivity() {
         return hero
     }
 
-    private fun dashboardUrl(): String? = (cachedIps ?: Device.localIps()).firstOrNull()?.let { "http://$it:${cfg.dashboardPort}" }
+    private fun dashboardUrl(): String? =
+        (if (hasCachedDashboardIp) cachedDashboardIp else Device.dashboardIpv4(this))?.let { "http://$it:${cfg.dashboardPort}" }
 
     private fun share() {
         val address = dashboardUrl() ?: return design.snackbar(getString(R.string.home_connect_wifi_share))
@@ -526,7 +528,8 @@ class MainActivity : MobileActivity() {
         try {
             worker.execute {
                 val dev = Device(this)
-                cachedIps = dev.ips
+                cachedDashboardIp = Device.dashboardIpv4(this)
+                hasCachedDashboardIp = true
                 val m = if (batteryOnly) null else runCatching { Metrics.sample(this) }.getOrNull()
                 runOnUiThread {
                     sampling = false
