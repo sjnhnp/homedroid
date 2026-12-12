@@ -1,13 +1,10 @@
 name: Build
 
 on:
-  push:
-    branches: [main]
-  pull_request:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v1.2.1.1; leave empty for v<baseVersion>.<run_number>)"
+        description: "Release tag (e.g. v1.2.2.1; leave empty for v<baseVersion>.<run_number>)"
         required: false
         type: string
       prerelease:

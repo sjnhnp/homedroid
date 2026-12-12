@@ -10,8 +10,8 @@
 | :--- | :--- | :--- |
 | `upstream` | `https://github.com/sudiptacmd/homedroid.git` | 上游官方仓库（只读拉取） |
 | `origin` | `https://github.com/sjnhnp/homedroid.git` | 个人 Fork 仓库（推送与触发 Actions 构建） |
-| `main` | 跟踪 `upstream/main` | **保持纯净上游镜像**，只执行 `git merge --ff-only upstream/main`，不要直接提交自定义改动 |
-| `custom/audit-fixes` | 本 Fork 长期维护分支 | 承载所有自定义安全修复、稳定性补丁与性能优化；每次同步上游时将 `main` 合并到此分支 |
+| `main` | 仅本地跟踪 `upstream/main` | **保持纯净上游镜像**，仅在本地执行 `git merge --ff-only upstream/main`（**不要推送到 `origin/main`**，避免触发上游 `main` 的自动构建与 Artifacts） |
+| `custom/audit-fixes` | 本 Fork 默认与长期维护分支 | 承载所有自定义安全修复、稳定性补丁、性能优化与手动 Release 构建；每次同步上游时将本地 `main` 合并到此分支后仅推送 `origin custom/audit-fixes` |
 
 ### 首次初始化 `upstream` Remote（仅需执行一次）
 
@@ -38,7 +38,7 @@ git fetch upstream
 | `app/src/main/java/dev/homedroid/LlamaRuntime.kt` | `S-08` | 独立临时文件 `File.createTempFile`（消除 TOCTOU）、伴生锁 `INSTALL_LOCK`、`MAX_RUNTIME_BYTES` 下载上限、不跟随符号链接清理、替换失败回滚 `runtime.old`。 | `KEEP` |
 | `app/src/main/java/dev/homedroid/Alpine.kt` & `AlpineTrustCore.kt` | `S-12`, `S-18`, `B-28` | 1) `MINIROOTFS_SHA256` 内置 3 架构官方校验和；2) `isApkMirrorTlsError` 防止外部 `wget`/`uv` TLS 失败永久降级 `/etc/apk/repositories`；3) `shellQuote` 保护含空格路径；4) `removeTree` 使用 `NOFOLLOW_LINKS` 清理悬空符号链接；5) 总是 `disconnect()`。 | **`ADAPT`**（若上游升级 `VERSION`，必须同步更新 `MINIROOTFS_SHA256`） |
 | `app/src/main/java/dev/homedroid/Updater.kt` | `B-13`, `B-14`, `FORK` | `REPO = "sjnhnp/homedroid"`（让内置更新器检测个人 Fork 的已签名 Release）；`ours.isNotEmpty() && theirs == ours`、`finally` 删 `update.apk`、512 MB 下载上限、锁内赋值 `total`、`CHECK_LOCK`、SemVer 预发布逐段比较。 | `KEEP` |
-| `.github/workflows/build.yml` & `app/build.gradle.kts` | `FORK-RELEASE` | `build.yml` 移除 Artifacts，改为在 `workflow_dispatch` 时强制校验 4 个签名 Secret（`HOMEDROID_KEYSTORE_*`）、注入 `-PhomedroidVersionName`/`-PhomedroidVersionCode` 并直接发布到 GitHub Release（含 `SHA256SUMS`）；`app/build.gradle.kts` 保留上游原版 `versionCode`/`versionName` 行，仅在下方追加可选属性覆盖行。 | `KEEP`（上游升级 `versionCode`/`versionName` 时直接接受上游版本号，保留下方 2 行覆盖与 `build.yml` Release 发布逻辑） |
+| `.github/workflows/build.yml` & `app/build.gradle.kts` | `FORK-RELEASE` | `build.yml` 仅保留 `workflow_dispatch` 手动触发（移除 `push`/`pull_request` 自动运行与 Artifacts），强制校验 4 个签名 Secret（`HOMEDROID_KEYSTORE_*`）、注入 `-PhomedroidVersionName`/`-PhomedroidVersionCode` 并直接发布到 GitHub Release（含 `SHA256SUMS`）；`app/build.gradle.kts` 保留上游原版 `versionCode`/`versionName` 行，仅在下方追加可选属性覆盖行。 | `KEEP`（上游升级 `versionCode`/`versionName` 时直接接受上游版本号，保留下方 2 行覆盖与 `build.yml` 仅手动 Release 发布逻辑） |
 | `app/src/main/java/dev/homedroid/AppArchive.kt` | `S-19` | 禁止根目录符号链接、`'D'` 条目拒绝符号链接、最大字节/条目限制。 | `KEEP` |
 | `app/src/main/java/dev/homedroid/AppUpdates.kt` & `AppUpdatesCore.kt` | `B-13` | `generation` 防旧检查覆盖新缓存、`recheckRequested`、`APK_LOCK`；PEP 440 epoch / pre / post / dev 正确排序并校验 `releases[infoVer]` 文件兼容性。 | `KEEP` |
 | `app/src/main/res/xml/network_security_config.xml` & `AndroidManifest.xml` | `S-07` | 对 GitHub / Alpine / PyPI / GHCR / Docker / PaperMC / Home Assistant 公共域名强制禁用明文 HTTP，同时保留局域网/Loopback 明文兼容。 | `KEEP` |
@@ -76,13 +76,12 @@ git fetch upstream
 
 ## 3. 标准智能合并流程（手动 / 配合 AI 助手）
 
-### 步骤 1：同步上游 `main`
+### 步骤 1：同步本地上游 `main`（不推送 `origin/main`）
 
 ```bash
 git fetch upstream
 git checkout main
 git merge --ff-only upstream/main
-git push origin main
 ```
 
 ### 步骤 2：在自定义分支上执行合并
