@@ -516,7 +516,8 @@ class ServerService : Service() {
                 ACTION_CLEAR -> "Clearing data of "
                 ACTION_UPDATE -> "Updating "
                 else -> "Removing "
-            } + app.name
+            } + app.name,
+            app.name,
         )
         var restartServices: Set<String> = app.serviceNames.toSet()
         val error = try {
@@ -525,7 +526,7 @@ class ServerService : Service() {
                 withAppStopped(app) {
                     wipe(app, apps, alpine, deleteLibrary)
                     // Recreates the default settings the install script writes.
-                    val rc = alpine.run(app.install, Jobs::line)
+                    val rc = alpine.run(app.install, Jobs::line, progress = true)
                     if (rc == 0) null else "install script exited with $rc"
                 }.also { if (app.authSetup != null) dropTailscaleRoute(app, paths) }
             } else if (action == ACTION_UPDATE) {
@@ -655,7 +656,7 @@ class ServerService : Service() {
                     }
                 }
                 targets.forEachIndexed { index, app ->
-                    Jobs.step("Updating (${index + 1}/${targets.size}): ${app.name}")
+                    Jobs.step("Updating (${index + 1}/${targets.size}): ${app.name}", app.name)
                     val err = if (app.update.kind == "apk" && apkUpgradeError != null) {
                         Jobs.line("Skipped ${app.name}: $apkUpgradeError")
                         apkUpgradeError
@@ -700,11 +701,14 @@ class ServerService : Service() {
             if (Oci.isUpToDate(dir, ref)) {
                 Jobs.line("$ref already up to date")
             } else {
-                Oci(arch, zstd = { input -> alpineZstdStream(alpine, input) }).pull(ref, dir, Jobs::line)
+                Jobs.clearProgress()
+                Oci(arch, zstd = { input -> alpineZstdStream(alpine, input) })
+                    .pull(ref, dir, Jobs::line) { done, total -> Jobs.reportBytes(done, total) }
+                Jobs.clearProgress()
             }
             alpine.prepareRootfs(dir)
         }
-        val rc = alpine.run(app.install, Jobs::line)
+        val rc = alpine.run(app.install, Jobs::line, progress = true)
         if (rc == 0) apps.markInstalled(app, true)
         return if (rc == 0) null else "install script exited with $rc"
     }
@@ -712,7 +716,7 @@ class ServerService : Service() {
     /** Streams a zstd-compressed layer through Alpine's `zstd -dc` without closing [input]. */
     private fun alpineZstdStream(alpine: Alpine, input: InputStream): InputStream {
         if (!File(alpine.root, "usr/bin/zstd").exists()) {
-            val rc = alpine.run("apk add --no-cache zstd", Jobs::line)
+            val rc = alpine.run("apk add --no-cache zstd", Jobs::line, progress = true)
             if (rc != 0) throw IOException("apk add zstd exited with $rc")
         }
         val pb = ProcessBuilder(alpine.command(listOf("/usr/bin/zstd", "-dc")))
@@ -801,7 +805,7 @@ class ServerService : Service() {
         val cfg = Config(this)
         val cluster = Cluster.instance
         val src = cluster?.state?.peer(from)
-        Jobs.begin("Moving ${app.name} from ${src?.name ?: "another phone"}")
+        Jobs.begin("Moving ${app.name} from ${src?.name ?: "another phone"}", app.name)
         var stoppedThere = false
         val error = try {
             if (cluster == null || src == null) throw java.io.IOException("That phone left the cluster")
@@ -879,6 +883,7 @@ class ServerService : Service() {
                             if (f.renameTo(bak)) backups += f to bak else alpine.removeGuestHost(f)
                         }
                         AppArchive.read(roots, res.body, maxBytes = maxOf(total * 2 + (256L shl 20), 1L shl 30)) { done ->
+                            Jobs.reportBytes(done, total.takeIf { it > 0 }, JobProgressCore.PHASE_COPY)
                             if (done - shown >= maxOf(total / 20, 32L shl 20)) { shown = done; Jobs.line("  ${mb(done)} of ${mb(total)}") }
                         }
                         for ((_, bak) in backups) alpine.removeGuestHost(bak)

@@ -104,7 +104,8 @@ class Alpine(private val ctx: Context, private val paths: Paths) {
             val partial = File(paths.root, "alpine.partial")
             try {
                 log("Downloading Alpine $VERSION ($arch)…")
-                download(base + name, tgz)
+                // A reading is only recorded while a job runs; the subject names this step in the progress label.
+                download(base + name, tgz) { done, total -> Jobs.reportBytes(done, total, subject = "Alpine Linux") }
                 if (sha256(tgz) != want) {
                     throw IOException("Alpine download is corrupt (checksum mismatch)")
                 }
@@ -165,7 +166,7 @@ class Alpine(private val ctx: Context, private val paths: Paths) {
     fun upgradePackages(log: (String) -> Unit): Int {
         val old = readRepositories()
         when (migrationStep()) {
-            AlpineBranchCore.Step.NONE -> return run("apk update && apk upgrade --no-cache", log)
+            AlpineBranchCore.Step.NONE -> return run("apk update && apk upgrade --no-cache", log, progress = true)
             AlpineBranchCore.Step.MIGRATE -> {
                 log("Moving ${AlpineBranchCore.label(AlpineBranchCore.branchOf(old))} to ${AlpineBranchCore.label(AlpineBranchCore.TARGET)}")
                 meta.mkdirs()
@@ -186,7 +187,7 @@ class Alpine(private val ctx: Context, private val paths: Paths) {
         }
         // The repositories now name the new branch; the marker stays until the upgrade has
         // succeeded, so an interrupted run is finished with --available next time.
-        val rc = run("apk upgrade --available --no-cache", log)
+        val rc = run("apk upgrade --available --no-cache", log, progress = true)
         if (rc == 0) migrationMarker.delete()
         return rc
     }
@@ -195,11 +196,15 @@ class Alpine(private val ctx: Context, private val paths: Paths) {
      * Runs a shell script inside Alpine, streaming output to [log]. Returns the exit code.
      * If an apk script fails with a TLS trust error (#28), the rootfs trust is repaired
      * ([repairTrust]) and the script runs once more.
+     *
+     * With [progress] (install and update jobs), `apk` and `wget` run through the [JobProgressCore.SHIM_DIR]
+     * shims, which write progress lines this function turns into [Jobs] progress instead of log lines.
+     * The programs, their arguments, output and exit codes are otherwise unchanged.
      */
-    fun run(script: String, log: (String) -> Unit, env: Map<String, String> = emptyMap()): Int {
+    fun run(script: String, log: (String) -> Unit, env: Map<String, String> = emptyMap(), progress: Boolean = false): Int {
         val seen = StringBuilder()
         val tee: (String) -> Unit = { line -> if (seen.length < 64 * 1024) seen.append(line).append('\n'); log(line) }
-        var rc = runOnce(script, tee, env)
+        var rc = runOnce(script, tee, env, progress)
         var stage = 0
         while (rc != 0 && stage < 2 && AlpineTrustCore.runsApk(script) &&
             AlpineTrustCore.isTlsTrustError(seen.toString())
@@ -210,19 +215,29 @@ class Alpine(private val ctx: Context, private val paths: Paths) {
             if (stage == 2 && !AlpineTrustCore.isApkMirrorTlsError(seen.toString())) break
             if (!repairTrust(stage, log)) continue
             seen.setLength(0)
-            rc = runOnce(script, tee, env)
+            rc = runOnce(script, tee, env, progress)
         }
         return rc
     }
 
-    private fun runOnce(script: String, log: (String) -> Unit, env: Map<String, String>): Int {
-        val pb = ProcessBuilder(command(listOf("/bin/sh", "-euc", script), env))
+    private fun runOnce(script: String, log: (String) -> Unit, env: Map<String, String>, progress: Boolean = false): Int {
+        val argv = listOf("/bin/sh", "-euc", script)
+        val cmd = if (!progress) command(argv, env) else command(
+            argv,
+            env + (JobProgressCore.SHIM_ENV to "1"),
+            baseEnv = BASE_ENV + ("PATH" to JobProgressCore.SHIM_DIR + ":" + BASE_ENV.getValue("PATH")),
+        )
+        val sink: (String) -> Unit = if (!progress) log else { line ->
+            val update = if (line.length < 80) JobProgressCore.parseLine(line) else null
+            if (update != null) Jobs.report(update) else log(line)
+        }
+        val pb = ProcessBuilder(cmd)
             .directory(paths.home)
             .redirectErrorStream(true)
         pb.environment().putAll(processEnv())
         val p = pb.start()
         p.outputStream.close()
-        p.inputStream.bufferedReader().forEachLine(log)
+        p.inputStream.bufferedReader().forEachLine(sink)
         return p.waitFor()
     }
 
@@ -294,8 +309,20 @@ class Alpine(private val ctx: Context, private val paths: Paths) {
         f.setExecutable(true, false)
     }
 
+    /** The apk and wget progress shims (see [run]); they do nothing unless a job switches them on. */
+    private fun writeShims() {
+        val dir = File(root, JobProgressCore.SHIM_DIR.removePrefix("/"))
+        dir.mkdirs()
+        for (name in listOf("apk", "wget")) {
+            val f = File(dir, name)
+            ctx.assets.open("shims/$name").use { input -> f.outputStream().use { input.copyTo(it) } }
+            f.setExecutable(true, false)
+        }
+    }
+
     /** Helper scripts bound into OCI app containers that need Homedroid bootstrap logic. */
     private fun writeHelpers() {
+        writeShims()
         helpersDir.mkdirs()
         val f = File(helpersDir, AUDIOBOOKSHELF_BOOTSTRAP)
         ctx.assets.open(AUDIOBOOKSHELF_BOOTSTRAP).use { input -> f.outputStream().use { input.copyTo(it) } }
@@ -486,10 +513,24 @@ class Alpine(private val ctx: Context, private val paths: Paths) {
             "vmstat" to "nr_free_pages 0\npgpgin 0\npgpgout 0\npswpin 0\npswpout 0\n",
         )
 
-        private fun download(url: String, dest: File) {
+        private fun download(url: String, dest: File, onProgress: ((done: Long, total: Long?) -> Unit)? = null) {
             val conn = open(url)
             try {
-                conn.inputStream.use { input -> dest.outputStream().use { input.copyTo(it) } }
+                val total = conn.contentLengthLong.takeIf { it > 0 }
+                conn.inputStream.use { input ->
+                    dest.outputStream().use { out ->
+                        val buf = ByteArray(64 * 1024)
+                        var done = 0L
+                        onProgress?.invoke(0, total)
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n < 0) break
+                            out.write(buf, 0, n)
+                            done += n
+                            onProgress?.invoke(done, total)
+                        }
+                    }
+                }
             } finally {
                 conn.disconnect()
             }
