@@ -26,6 +26,8 @@ class Alpine(private val ctx: Context, private val paths: Paths) {
      * Arguments to run [argv] as (fake) root inside Alpine, or inside another [rootfs] such as
      * a pulled container image. Pair with [processEnv]. [binds] maps host folders onto guest
      * paths; [sysvipc] emulates System V IPC, which Android kernels lack (PostgreSQL needs it).
+     * [bindHome] mounts the SSH home at /mnt/homedroid: only for the user's own interactive shell,
+     * never for modules, images or deployments (a compromised app could add an SSH key there).
      */
     fun command(
         argv: List<String>,
@@ -35,6 +37,7 @@ class Alpine(private val ctx: Context, private val paths: Paths) {
         workdir: String = "/root",
         baseEnv: Map<String, String> = BASE_ENV,
         sysvipc: Boolean = false,
+        bindHome: Boolean = false,
     ): List<String> = buildList {
         add(paths.exe("proot"))
         addAll(listOf("-0", "--link2symlink", "--kill-on-exit", "-r", rootfs.path, "-w", workdir))
@@ -42,7 +45,7 @@ class Alpine(private val ctx: Context, private val paths: Paths) {
         for (bind in BINDS) addAll(listOf("-b", bind))
         // Android hides these from apps; programs that read them get plausible stand-ins.
         for (name in FAKE_PROC.keys + "meminfo") addAll(listOf("-b", "${File(meta, "proc/$name").path}:/proc/$name"))
-        addAll(listOf("-b", "${paths.home.path}:/mnt/homedroid"))
+        addAll(homeBind(paths.home.path, bindHome))
         // Android's own userland, so bionic programs (the MediaCodec FFmpeg) run in Alpine
         // too. The lib dir keeps its real path: the linker picks its namespace from it. Not in
         // images: they may mount their own data at /data, where the lib dir would appear.
@@ -78,7 +81,7 @@ class Alpine(private val ctx: Context, private val paths: Paths) {
      */
     fun shellPrefix(argv: List<String> = emptyList()): String {
         val env = processEnv().entries.joinToString(" ") { "${it.key}=${shellQuote(it.value)}" }
-        return "$env " + command(argv).joinToString(" ", transform = ::shellQuote)
+        return "$env " + command(argv, bindHome = true).joinToString(" ", transform = ::shellQuote)
     }
 
     /** Updates the startup file read by new Terminal and SSH sessions. */
@@ -95,7 +98,8 @@ class Alpine(private val ctx: Context, private val paths: Paths) {
             val arch = arch()
             val base = "https://dl-cdn.alpinelinux.org/alpine/v$BRANCH/releases/$arch/"
             val name = "alpine-minirootfs-$VERSION-$arch.tar.gz"
-            val want = MINIROOTFS_SHA256[arch] ?: throw IOException("no pinned Alpine checksum for $arch")
+            val want = AlpineBranchCore.MINIROOTFS_SHA256[arch]
+                ?: throw IOException("no pinned Alpine checksum for $arch")
             val tgz = File.createTempFile("alpine-minirootfs-", ".tar.gz", paths.tmp)
             val partial = File(paths.root, "alpine.partial")
             try {
@@ -132,6 +136,59 @@ class Alpine(private val ctx: Context, private val paths: Paths) {
         refresh()
         // The first module install might fail after Alpine itself was unpacked.
         if (firstInstall) refreshShellRc()
+    }
+
+    private val reposFile get() = File(root, "etc/apk/repositories")
+
+    private fun readRepositories(): String = runCatching { reposFile.readText() }.getOrDefault("")
+
+    /** Release branch this rootfs installs packages from (such as "3.24"), or null if unknown. */
+    fun branch(): String? = AlpineBranchCore.branchOf(readRepositories())
+
+    /** True when the rootfs was made by an older Homedroid and still uses an older Alpine branch. */
+    fun migrationPending(): Boolean = installed && migrationStep() != AlpineBranchCore.Step.NONE
+
+    private val migrationMarker get() = File(meta, "alpine-migrating")
+
+    private fun migrationStep() = AlpineBranchCore.step(readRepositories(), migrationMarker.exists())
+
+    /** Repositories text as it would be after the branch migration; for the update check. */
+    fun migratedRepositories(): String = AlpineBranchCore.rewriteRepositories(readRepositories())
+
+    /**
+     * Upgrades every installed apk package. A rootfs on an older Alpine branch is first moved to
+     * this build's branch (repositories rewritten, then `apk upgrade --available`, the standard
+     * release upgrade); installed modules and their data stay as they are. If the new indexes
+     * cannot be fetched the old repositories are put back, so an offline phone is left unchanged.
+     * Returns the exit code of the failing step, or 0.
+     */
+    fun upgradePackages(log: (String) -> Unit): Int {
+        val old = readRepositories()
+        when (migrationStep()) {
+            AlpineBranchCore.Step.NONE -> return run("apk update && apk upgrade --no-cache", log)
+            AlpineBranchCore.Step.MIGRATE -> {
+                log("Moving ${AlpineBranchCore.label(AlpineBranchCore.branchOf(old))} to ${AlpineBranchCore.label(AlpineBranchCore.TARGET)}")
+                meta.mkdirs()
+                migrationMarker.writeText(old)
+                reposFile.writeText(AlpineBranchCore.rewriteRepositories(old))
+                val rc = run("apk update", log)
+                if (rc != 0) {
+                    reposFile.writeText(old)
+                    migrationMarker.delete()
+                    return rc
+                }
+            }
+            AlpineBranchCore.Step.RESUME -> {
+                log("Finishing the move to ${AlpineBranchCore.label(AlpineBranchCore.TARGET)}")
+                val rc = run("apk update", log)
+                if (rc != 0) return rc
+            }
+        }
+        // The repositories now name the new branch; the marker stays until the upgrade has
+        // succeeded, so an interrupted run is finished with --available next time.
+        val rc = run("apk upgrade --available --no-cache", log)
+        if (rc == 0) migrationMarker.delete()
+        return rc
     }
 
     /**
@@ -375,14 +432,12 @@ class Alpine(private val ctx: Context, private val paths: Paths) {
     }
 
     companion object {
+        /** proot arguments that mount the SSH [home] at /mnt/homedroid, or none. */
+        fun homeBind(home: String, bind: Boolean): List<String> = if (bind) listOf("-b", "$home:/mnt/homedroid") else emptyList()
+
         private val HOST_RESOLV_LOCK = Any()
-        private const val BRANCH = "3.24"
-        private const val VERSION = "3.24.2"
-        private val MINIROOTFS_SHA256 = mapOf(
-            "aarch64" to "9bf70a7f18ea44094cbb5f70c58f9af129c8214745743db0e68e5502cc2ce773",
-            "armv7" to "5552f1ef2398cee46ef2cf733f8f1258f39a77ad065dfd47282fc0df9fe1976c",
-            "x86_64" to "c5ca053cfe1d85c5b96dff8b9bc57045f7f184a30ffb6b65776409ca90388677",
-        )
+        private const val BRANCH = AlpineBranchCore.TARGET
+        private const val VERSION = AlpineBranchCore.TARGET_VERSION
         private val SAFE_SHELL_TOKEN = Regex("[A-Za-z0-9_./:=,@+-]+")
         internal fun shellQuote(s: String): String =
             if (SAFE_SHELL_TOKEN.matches(s)) s else "'" + s.replace("'", "'\\''") + "'"

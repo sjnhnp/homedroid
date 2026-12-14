@@ -202,6 +202,7 @@ the same way; see [Requirements and limitations](#requirements-and-limitations).
 | Network tools | Discovery, ping, traceroute, DNS, nmap, HTTP checks, whois, speed tests | 8800 |
 | Wake on LAN | Magic packets for saved computers | 8800 |
 | Battery guard | Switches a smart plug so a plugged-in phone's battery stays between two levels | 8800 |
+| IR blaster | Sends infrared codes from the phone's own emitter (phones that have one; off by default; [guide](docs/guides/ir-blaster.md)) | 8800 |
 | Cluster | Paired phones, service management and file/app moves over mutual TLS | 8801 |
 | MCP server | Assistant tools, separate token, off by default | 8800, `/mcp` |
 | Mail (Stalwart) | SMTP, IMAP and JMAP for your own domain; web admin | 2525, 2587, 4650, 9930, 8825 |
@@ -213,6 +214,8 @@ the same way; see [Requirements and limitations](#requirements-and-limitations).
 | Romm | ROM library for retro games with scraping and play in the browser (64-bit phones) | 8095 |
 | Fireshare | Share game clips and videos as a browsable gallery with public links | 8010 |
 | OpenTubeX Sync | Sync server for OpenTubeX subscriptions, playlists, history and settings | 8180 |
+| YTPTube | Web interface for yt-dlp: queue, schedule and watch downloads from YouTube and other sites (64-bit phones) | 8480 |
+| opencode | AI coding agent with a web interface, reached over Tailscale HTTPS or a private domain (64-bit phones) | 4096 |
 | Wi-Fi repeater | Wi-Fi Direct network with HTTP, SOCKS5 and PAC proxies | 8282, 8283, 8284 |
 | Tailscale / Cloudflare Tunnel | Private / public remote access | Service-dependent |
 
@@ -247,6 +250,7 @@ each module card, and the phone app on each app.
 | Local AI (llama.cpp) | model size + 0.3–1 GB | high | Every core while it answers, nothing in between. A 1.5B model needs about 1.5 GB in all, a 3B model about 2.5 GB. |
 | Wake on LAN | under 1 MB | low | Runs only while sending a wake-up packet. |
 | Battery guard | under 1 MB | low | Checks the battery once a minute and sends one request when the plug has to switch. |
+| IR blaster | under 1 MB | low | Runs only while sending an infrared signal. |
 | Wi-Fi repeater | 10–30 MB | medium | Grows with the traffic of the devices on its network. |
 | Network tools | about 5 MB | low | Scans and speed tests run only when you start them. |
 | Jellyfin | 200–450 MB | high | Light when your devices play files as they are. Converting video decodes it in software and can use every core. |
@@ -271,6 +275,8 @@ each module card, and the phone app on each app.
 | Romm | 450–800 MB | medium | MariaDB and the Python processes stay resident; scraping a new library keeps a core busy for a while. |
 | Fireshare | 200–400 MB | medium | About 200 MB idle; making thumbnails and transcoded previews after an upload keeps a core busy for a while. |
 | OpenTubeX Sync | 20–40 MB | low | About 21 MB idle; a sync uses a little CPU for a moment. |
+| YTPTube | 150–400 MB (estimate) | medium | Mostly idle between downloads; downloading, merging and converting with ffmpeg keep a core busy while a video is processed. |
+| opencode | 200–500 MB (estimate) | medium | Mostly idle between requests; while the agent builds or indexes a project or runs commands, CPU and memory use rise. |
 
 Homedroid itself takes about 75 MB. As a rule of thumb, a phone with 3 GB of RAM runs the file
 server, Jellyfin, qBittorrent and a few small services comfortably. Add the whole media
@@ -294,7 +300,7 @@ screens are also available in Brazilian Portuguese, Arabic, Traditional Chinese 
 and Russian.
 Arabic uses a right-to-left layout. Choose **Settings → Language** to switch languages or follow
 the phone. English is the source catalogue and fallback. Direct Share, module search, selected module dialogs and the
-Battery guard page, the Settings Diagnostics card and the "Keep logs in memory only" setting follow the browser language in English, Brazilian Portuguese, Arabic and Russian. Most of
+Battery guard and IR blaster pages, the Settings Diagnostics card and the "Keep logs in memory only" setting follow the browser language in English, Brazilian Portuguese, Arabic and Russian. Most of
 the dashboard, app library, widget content and in-app help remain in English. The website has
 English, Brazilian Portuguese and Russian routes; the [Traditional Chinese README](README.zh-TW.md) covers
 the shipped phone-app translation and its current limits.
@@ -311,6 +317,17 @@ and choose **Copy direct link** to bookmark that page alone, such as `http://<ph
 `http://<phone-ip>:8800/files`. A direct link opens just that menu, with **Open dashboard** to get
 back to the whole dashboard, and asks for the dashboard password like the main address. MCP keeps
 `/mcp` for AI clients, so it has no direct link.
+
+### Viewer password
+
+Set an optional second, read-only password in **Settings → Viewer password** on the dashboard, or
+**Settings → Access → Viewer password** in the phone app. Anyone who logs in with it sees a
+**View only** badge and can look at the Overview, Modules and Deployments pages, and nothing else:
+the phone refuses every other request with 403 (no terminal, files, logs, AI, MCP, cluster or any
+change), and leaves out generated logins, connection details, keys and tokens. It needs 12-128
+characters, must differ from the dashboard password, is stored only as a salted hash, shares the
+dashboard password's attempt limits, and setting or removing it signs viewers out. Scripts cannot
+use it as a bearer token.
 
 ### Direct Share
 
@@ -493,6 +510,48 @@ the channel and video details that clients submit against YouTube. The account d
 folder. When an update brings database changes, the server first copies the database to
 `db.sqlite.pre-migration-<version>` next to it.
 
+## YouTube and other video downloads (YTPTube)
+
+Install **YTPTube** on a 64-bit phone for a web interface to [yt-dlp](https://github.com/yt-dlp/yt-dlp):
+paste links, pick a preset, schedule channel or playlist tasks and watch or download the results.
+Open it at the phone's address on port 8480 (for example `http://192.168.1.20:8480`). The first
+person to open it creates the administrator account, so do that right after installing; the card
+says so until you dismiss the notice. Downloads go to the **Downloads** folder, which you can move to
+a USB drive or SD card under Storage; settings and the history database stay in the module's data
+folder. YTPTube runs the yt-dlp that ships in its pinned image and never fetches a newer one when
+it starts, so starting works offline and runs only code the catalog has pinned. Sites change often,
+so yt-dlp fixes arrive when Homedroid pins a newer YTPTube image: press **Update** on the card when
+it shows one. Homedroid pins the image by digest and checks it offline, so **Up to date** means the
+image matches the catalog, not that yt-dlp is the newest release. Two upstream features are off to keep it light: the bundled YouTube token helper and the
+console. YouTube downloads that need that helper can fail, which is yt-dlp's choice, not a Homedroid
+setting. The administrator can pass any yt-dlp option, including ones that run commands, so use a
+strong password and keep the module on your network or reach it over HTTPS through **Domains** or a
+tunnel. YTPTube contacts only the sites you download from; it does not check for updates itself.
+
+## AI coding agent (opencode)
+
+Install **opencode** on a 64-bit phone for the [opencode](https://github.com/anomalyco/opencode) coding
+agent with its web interface. **It edits files and runs commands on the phone and sends your code
+to the AI provider you configure**, so treat access to it like a shell on the phone.
+
+Homedroid has no login proxy in front of module pages, so opencode's own password is the lock:
+its server refuses every request without it. Homedroid generates a long random password on install
+(sign in as `opencode`; it is under Connection details, which needs your dashboard login) and keeps
+it out of the module settings and logs. The server also listens on `127.0.0.1` only and the card
+has no Open button, so nothing on your LAN can reach it directly. Loopback alone is not a boundary:
+Tailscale, tunnels and other apps on the phone reach `127.0.0.1` too, which is why the password
+matters. Reach it over the Tailscale card's **App HTTPS addresses** set to **Tailnet** for opencode,
+or through a private domain, and never set it to **Public** (Funnel).
+
+The web interface asks for a provider and key on first use; keys stay in the module's data folder.
+Homedroid turns off opencode's free hosted models (so nothing is sent anywhere until you add a
+provider), session sharing, self-updates and timed automations. opencode still fetches its model
+list from models.dev and talks to the provider you choose. Its working folder is **Projects**
+(`/srv/opencode`), which you can move to other storage; that is where it starts, not a sandbox,
+because it runs as the module's root user inside Alpine and can reach anything Alpine can. The
+module pins one opencode release (checked against its SHA-256) and **Update** installs the release
+the catalog pins.
+
 ## Jellyfin, Immich and home automation
 
 Jellyfin and qBittorrent share the Media folder. Completed downloads appear in Jellyfin’s
@@ -659,6 +718,20 @@ follows the browser language (English, Brazilian Portuguese, Arabic, Russian).
 dashboard. **Network tools** run on the phone: discovery, ping, traceroute, DNS, nmap, HTTP
 checks, whois and iperf3/internet speed tests. Packet capture needs root and is not included.
 
+**IR blaster** lets a phone with an infrared emitter (many Xiaomi and some other Android phones) send
+IR codes to TVs, air conditioners and similar gear, for example from a Home Assistant automation. It is off by
+default and appears as available only when the phone reports an emitter; otherwise its card says the phone has
+no IR emitter. It uses only Android's `ConsumerIrManager` (the normal `TRANSMIT_IR` permission): no root, and no network
+calls of its own. The dashboard's **IR blaster** page shows the emitter's carrier frequencies, sends a test code and
+shows a Home Assistant snippet. From scripts and Home Assistant, `POST /api/ir/transmit` with
+`Authorization: Bearer <dashboard password>` and either `{"frequency": 38000, "pattern": [9000, 4500, 560, 560]}`
+(microseconds, alternating on and off, starting with on) or `{"pronto": "0000 006D …"}` (a learned Pronto hex code).
+`GET /api/ir` reports availability and the frequency ranges. Requests are checked strictly (frequency inside the
+emitter's ranges, or 30–60 kHz if it does not report any; 1 to 1024 values of 1 to 1,000,000 microseconds; at most 2 seconds in
+total) and sent one at a time. The page follows the browser language (English, Brazilian Portuguese, Arabic, Russian).
+This module has only been tested with unit tests and the dashboard mock; the emulator has no IR emitter, so it
+still needs a check on a phone that has one.
+
 **Cluster → Add a phone** pairs devices with a matching code. Switch phones in one dashboard,
 move apps with their data, copy files directly between phones and view every camera together.
 Cluster traffic uses mutual TLS on 8801. Paired phones can control one another, so protect
@@ -686,7 +759,7 @@ every dashboard. General app failover is not automatic.
   own manual says it must run as root unless you do not plan on joining networks. Android hands
   a TUN device only to an app that takes the phone’s VPN slot through `VpnService`, which
   Homedroid does not do. Alpine also stopped packaging `zerotier-one` after 3.17, and Homedroid
-  runs Alpine 3.24, so `apk add zerotier-one` has nothing to install. Use Tailscale for private
+  runs Alpine 3.25, so `apk add zerotier-one` has nothing to install. Use Tailscale for private
   access or Cloudflare Tunnel for a public hostname.
 
 A phone is useful for files, media and small services. A Raspberry Pi is a better fit for

@@ -36,7 +36,7 @@ git fetch upstream
 | `app/src/main/java/dev/homedroid/Tar.kt` | `S-01`, `B-03`, `S-27` | 1) `extract()` 入口 `added.clear()` 修复 OCI `.wh..wh..opq`；2) 禁止 `rel.isEmpty()` / `target.path == rootPath` 被 `deleteHost` 或替换为符号链接；3) 校验 whiteout 名称非空/非 `.`/`..`；4) 限制条目数（500k）、总字节数（8 GiB）与 base-256 溢出。 | `KEEP` / `DROP-IF-EQUIVALENT` |
 | `app/src/main/java/dev/homedroid/Oci.kt` | `S-01`, `S-07`, `S-27` | 1) `requireDigest` 校验所有 `sha256:` 格式；2) `fetchJson` 校验 `@sha256:` 清单、架构清单及 `configDigest` 摘要；3) 重定向与 `token()` 强制 `https://`、URL 编码并关闭连接；4) 失败清理 `.partial` 并原子替换 `.old` 回滚；5) 限制尾部排空字节数。 | `KEEP` |
 | `app/src/main/java/dev/homedroid/LlamaRuntime.kt` | `S-08` | 独立临时文件 `File.createTempFile`（消除 TOCTOU）、伴生锁 `INSTALL_LOCK`、`MAX_RUNTIME_BYTES` 下载上限、不跟随符号链接清理、替换失败回滚 `runtime.old`。 | `KEEP` |
-| `app/src/main/java/dev/homedroid/Alpine.kt` & `AlpineTrustCore.kt` | `S-12`, `S-18`, `B-28` | 1) `MINIROOTFS_SHA256` 内置 3 架构官方校验和；2) `isApkMirrorTlsError` 防止外部 `wget`/`uv` TLS 失败永久降级 `/etc/apk/repositories`；3) `shellQuote` 保护含空格路径；4) `removeTree` 使用 `NOFOLLOW_LINKS` 清理悬空符号链接；5) 总是 `disconnect()`。 | **`ADAPT`**（若上游升级 `VERSION`，必须同步更新 `MINIROOTFS_SHA256`） |
+| `app/src/main/java/dev/homedroid/AlpineBranchCore.kt`, `Alpine.kt`, `AlpineTrustCore.kt` | `S-12`, `S-18`, `B-28` | 1) `AlpineBranchCore.MINIROOTFS_SHA256` 内置 3 架构官方校验和；2) `isApkMirrorTlsError` 防止外部 `wget`/`uv` TLS 失败永久降级 `/etc/apk/repositories`；3) `shellQuote` 保护含空格路径；4) `removeTree` 使用 `NOFOLLOW_LINKS` 清理悬空符号链接；5) 总是 `disconnect()`。 | **`ADAPT`**（若上游升级 `AlpineBranchCore.TARGET_VERSION`，必须同步核对并更新 `MINIROOTFS_SHA256`） |
 | `app/src/main/java/dev/homedroid/Updater.kt` | `B-13`, `B-14`, `FORK` | `REPO = "sjnhnp/homedroid"`（让内置更新器检测个人 Fork 的已签名 Release）；`ours.isNotEmpty() && theirs == ours`、`finally` 删 `update.apk`、512 MB 下载上限、锁内赋值 `total`、`CHECK_LOCK`、SemVer 预发布逐段比较。 | `KEEP` |
 | `.github/workflows/build.yml` & `app/build.gradle.kts` | `FORK-RELEASE` | `build.yml` 仅保留 `workflow_dispatch` 手动触发（移除 `push`/`pull_request` 自动运行与 Artifacts），强制校验 4 个签名 Secret（`HOMEDROID_KEYSTORE_*`）、注入 `-PhomedroidVersionName`/`-PhomedroidVersionCode` 并直接发布到 GitHub Release（含 `SHA256SUMS`）；`app/build.gradle.kts` 保留上游原版 `versionCode`/`versionName` 行，仅在下方追加可选属性覆盖行。 | `KEEP`（上游升级 `versionCode`/`versionName` 时直接接受上游版本号，保留下方 2 行覆盖与 `build.yml` 仅手动 Release 发布逻辑） |
 | `app/src/main/java/dev/homedroid/AppArchive.kt` | `S-19` | 禁止根目录符号链接、`'D'` 条目拒绝符号链接、最大字节/条目限制。 | `KEEP` |
@@ -99,7 +99,7 @@ git diff --name-only main...HEAD
 ```
 
 **三项必查版本联动项**（即使没有字面冲突也要核对）：
-1. 检查 `Alpine.kt` 中的 `VERSION` 是否被上游修改：若变了，执行下面命令拉取新版本 SHA-256 并更新 `MINIROOTFS_SHA256`：
+1. 检查 `AlpineBranchCore.kt` 中的 `TARGET` / `TARGET_VERSION` 是否被上游修改：若变了，执行下面命令拉取新版本 SHA-256 并核对/更新 `AlpineBranchCore.MINIROOTFS_SHA256`：
    ```bash
    for arch in aarch64 armv7 x86_64; do
      curl -fsSL "https://dl-cdn.alpinelinux.org/alpine/v<BRANCH>/releases/$arch/alpine-minirootfs-<VERSION>-$arch.tar.gz.sha256"
@@ -138,7 +138,7 @@ git push origin custom/audit-fixes
 > 1. 执行 `git fetch upstream`，将 `main` 快进到 `upstream/main`；
 > 2. 切回 `custom/audit-fixes` 分支并合并 `main`；
 > 3. 逐个分析冲突文件：参照 `docs/UPSTREAM_MERGE_GUIDE.md` 的 Patch Registry，若上游已经用等价或更优方案修复某项则采用上游，若未修复则保留我们的安全/稳定性/性能防线并完整吸收上游新功能；
-> 4. 即使未产生字面冲突，也检查 `Alpine.kt` 的 `VERSION`、`native/build.sh` 与 `tools/build-go-native.ps1` 的 Go 组件版本号以及 `native/sshd/go.mod` 依赖，按文档要求同步刷新固定校验和/Commit SHA；
+> 4. 即使未产生字面冲突，也检查 `AlpineBranchCore.kt` 的 `TARGET_VERSION`、`native/versions.env` 与 `tools/build-go-native.ps1` 的 Go 组件版本号以及 `native/sshd/go.mod` 依赖，按文档要求同步刷新固定校验和/Commit SHA；
 > 5. 运行 `AuditFixesTest`、全量单元测试、Lint、Node 测试和 `GOOS=linux go vet ./...` 验证无回归，然后推送到 `origin` 并通过手动触发 GitHub Actions 编译新 APK。
 
 ---

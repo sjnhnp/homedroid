@@ -168,7 +168,20 @@ object AppUpdates {
                 val lines = mutableListOf<String>()
                 try {
                     val rc = synchronized(APK_LOCK) {
-                        if (Jobs.running) -1 else alpine.run("apk update && apk version -l '<'", lines::add)
+                        if (Jobs.running) {
+                            -1
+                        } else {
+                            // A rootfs still on an older Alpine branch is compared with the new branch's
+                            // indexes (nothing is changed on disk); if that fails, check its own branch.
+                            var code = if (alpine.migrationPending()) {
+                                alpine.run(AlpineBranchCore.migrationCheckScript(alpine.migratedRepositories()), lines::add)
+                            } else -1
+                            if (code != 0) {
+                                lines.clear()
+                                code = if (Jobs.running) -1 else alpine.run("apk update && apk version -l '<'", lines::add)
+                            }
+                            code
+                        }
                     }
                     if (rc == 0) {
                         val upgradable = AppUpdatesCore.parseApkUpgradable(lines.joinToString("\n"), apkInstalled)

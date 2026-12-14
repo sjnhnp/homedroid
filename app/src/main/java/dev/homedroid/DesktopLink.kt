@@ -92,8 +92,7 @@ class DesktopLink private constructor(private val ctx: Context) {
             if (r.headers["content-type"]?.substringBefore(';')?.trim()?.equals("application/json", ignoreCase = true) != true) {
                 return Response.error(400, "Use application/json")
             }
-            if (r.length > 16 * 1024) return Response.error(413, "Pairing request too large")
-            val body = r.json()
+            val body = r.json(PRE_AUTH_BODY)
             val name = body.getString("name"); val os = body.getString("os"); val version = body.getString("version")
             require(name.isNotBlank() && name.length <= 80 && os in setOf("windows", "linux", "macos") && version.length <= 40)
             return synchronized(this) {

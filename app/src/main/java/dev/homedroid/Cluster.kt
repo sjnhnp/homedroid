@@ -386,7 +386,10 @@ class Cluster(context: Context, private val route: (Request, Peer) -> Response) 
             .setTimeoutAfter(ClusterState.PAIR_TIMEOUT)
             .setAutoCancel(true)
         if (!AppLock.enabled(ctx)) {
-            b.addAction(Notification.Action.Builder(null, "Approve", action(ClusterReceiver.APPROVE)).build())
+            // Approving gives the other phone full control, so a locked phone must be unlocked first (API 31+).
+            b.addAction(Notification.Action.Builder(null, "Approve", action(ClusterReceiver.APPROVE)).apply {
+                if (android.os.Build.VERSION.SDK_INT >= 31) setAuthenticationRequired(true)
+            }.build())
         }
         b.addAction(Notification.Action.Builder(null, "Reject", action(ClusterReceiver.REJECT)).build())
         nm.notify(notificationId(peer.id), b.build())

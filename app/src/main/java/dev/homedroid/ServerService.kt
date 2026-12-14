@@ -545,7 +545,7 @@ class ServerService : Service() {
                     alpine.ensure(Jobs::line)
                     if (apkUpgrade) {
                         Jobs.line("Upgrading Alpine packages")
-                        val rc = alpine.run("apk update && apk upgrade --no-cache", Jobs::line)
+                        val rc = alpine.upgradePackages(Jobs::line)
                         if (rc != 0) throw java.io.IOException("apk upgrade exited with $rc")
                     }
                     installApp(app, apps, alpine, paths)
@@ -648,7 +648,7 @@ class ServerService : Service() {
                     Jobs.line("Upgrading Alpine packages")
                     try {
                         alpine.ensure(Jobs::line)
-                        val rc = alpine.run("apk update && apk upgrade --no-cache", Jobs::line)
+                        val rc = alpine.upgradePackages(Jobs::line)
                         if (rc != 0) apkUpgradeError = "apk upgrade exited with $rc"
                     } catch (e: Exception) {
                         apkUpgradeError = e.message ?: e.toString()
