@@ -43,7 +43,7 @@ git fetch upstream
 | `app/src/main/java/dev/homedroid/AppUpdates.kt` & `AppUpdatesCore.kt` | `B-13` | `generation` 防旧检查覆盖新缓存、`recheckRequested`、`APK_LOCK`；PEP 440 epoch / pre / post / dev 正确排序并校验 `releases[infoVer]` 文件兼容性。 | `KEEP` |
 | `app/src/main/res/xml/network_security_config.xml` & `AndroidManifest.xml` | `S-07` | 对 GitHub / Alpine / PyPI / GHCR / Docker / PaperMC / Home Assistant 公共域名强制禁用明文 HTTP，同时保留局域网/Loopback 明文兼容。 | `KEEP` |
 | `native/sshd/main.go`, `terminal.go`, `go.mod`, `go.sum` | `S-10`, `S-12`, `S-24` | 1) 读取后 `os.Unsetenv("HOMEDROID_TERMINAL_TOKEN")`；2) 支持 `unix:<path>` 私有套接字（`0700`/`0600`）；3) `checkKey` 逐行跳过坏行不中断；4) `hangup()` 用 done channel 消除数据竞态；5) 通道上限 32 + 拨号超时 10s；6) `golang.org/x/crypto >= v0.59.0`。 | `KEEP` / `ADAPT`（若上游升级更高版本 `x/crypto`，取更高版本） |
-| `native/build.sh`, `tools/build-go-native.ps1`, `native/security-check.sh` | `S-12` | 锁定 `caddy`/`cloudflared`/`tailscale` 的 40 位 Commit SHA，并将 `API` 统一为 `26`，同时对 `cloudflared` 应用 `native/patches/cloudflared-android-dns.patch`。 | **`ADAPT`**（若上游升级三者版本号，需运行 `git ls-remote --tags` 更新 `*_COMMIT`） |
+| `native/versions.env`, `native/prepare-go-sources.sh`, `native/build.sh`, `tools/build-go-native.ps1`, `native/security-check.sh` | `S-12` | 在 `native/versions.env` 锁定 `caddy`/`cloudflared`/`tailscale` 的 40 位 Commit SHA，在 `native/prepare-go-sources.sh` 校验 Commit SHA 并对 `cloudflared` 应用 `native/patches/cloudflared-android-dns.patch`，并将 `API` 统一为 `26`。 | **`ADAPT`**（若上游升级三者版本号，需运行 `git ls-remote --tags` 更新 `*_COMMIT`） |
 | `native/patches/cloudflared-android-dns.patch`, `Paths.kt`, `Alpine.kt`, `ClusterCore.kt`, `Services.kt`, `ServerService.kt` | `B-29`, `B-30` | 1) 修复 Android 下 Go `net.LookupSRV` 永远回退 `[::1]:53` 导致 `cloudflared` 无限重启的官方 Bug：同步 Android 活跃网络与自定义 `appsDns` 到 `etc/resolv.conf`（`Alpine.refresh()` + 网络变更实时刷新），通过 `HOMEDROID_RESOLV_CONF` 让 `cloudflared` 使用真实 DNS + `1.1.1.1`/`8.8.8.8`/`223.5.5.5`/`2606:4700:4700::1111` 解析 SRV 并在系统 `net.LookupIP` 失败时兜底；2) `ClusterCore.writeDurably` 改用 `Files.createTempFile` 消除多线程写入 `.tmp` 竞态并清理失败临时文件。 | `KEEP` / `DROP-IF-EQUIVALENT` |
 | `app/src/main/assets/apps.json` | `S-26` | `qbittorrent` 使用 `--form-string`、`adguard` `.initial-password` 用 `umask 077` + `chmod 600`、`stalwart`/`filex` 使用 `mktemp -d` + `trap`、`homeassistant` 先装 `.new` 再原子替换。 | `KEEP`（保留上游新增/更新的应用） |
 
@@ -105,7 +105,7 @@ git diff --name-only main...HEAD
      curl -fsSL "https://dl-cdn.alpinelinux.org/alpine/v<BRANCH>/releases/$arch/alpine-minirootfs-<VERSION>-$arch.tar.gz.sha256"
    done
    ```
-2. 检查 `native/build.sh` 中的 `CADDY_VERSION` / `CLOUDFLARED_VERSION` / `TAILSCALE_VERSION` 是否被上游修改：若变了，执行 `git ls-remote --tags <repo> "refs/tags/<tag>*"` 取 `^{}` 对应的 40 位 Commit SHA 同步更新 `native/build.sh` 与 `tools/build-go-native.ps1`。
+2. 检查 `native/versions.env` 中的 `CADDY_VERSION` / `CLOUDFLARED_VERSION` / `TAILSCALE_VERSION` 是否被上游修改：若变了，执行 `git ls-remote --tags <repo> "refs/tags/<tag>*"` 取 `^{}` 对应的 40 位 Commit SHA 同步更新 `native/versions.env` 与 `tools/build-go-native.ps1`。
 3. 检查 `native/sshd/go.mod` 与 `native/go-security-deps.txt`：确保 `native/sshd` 的 `golang.org/x/crypto` 版本不低于 `native/go-security-deps.txt`。
 
 ### 步骤 4：提交前完整验证
