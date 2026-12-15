@@ -18,6 +18,9 @@ test('every valkey/redis service in the catalog requires the generated password'
     assert.equal(svc.env?.VALKEY_PASSWORD, '{{secret}}', `${app.id} valkey gets the app secret`);
     assert.match(sh, /requirepass %s/, `${app.id} writes requirepass to a config file`);
     assert.match(sh, /umask 077/);
+    assert.match(app.install, /valkey-lua/, `${app.id} installs valkey-lua for Valkey 9.1+`);
+    assert.match(sh, /include \/etc\/valkey\/modules\/lua\.conf/, `${app.id} loads Alpine's valkey-lua config`);
+    assert.match(sh, /loadmodule \/usr\/lib\/valkey\/modules\/lua\.so/, `${app.id} falls back to loading lua.so directly`);
     assert.doesNotMatch(sh, /--requirepass/, 'the password must not be on the command line');
     for (const line of sh.split('\n').filter(l => /exec valkey-server/.test(l))) {
       assert.match(line, /exec valkey-server \S+\.conf /, `${app.id}: every launch passes the config`);
