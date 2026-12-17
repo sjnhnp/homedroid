@@ -1090,3 +1090,11 @@ test('start order: the card names what a module waits for, and the dialog saves 
   await cancelled;
   assert.equal(calls.length, 1);
 });
+
+test('every inline script in dashboard.html parses without syntax or duplicate top-level errors', () => {
+  const scripts = [...html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/g)];
+  assert.ok(scripts.length > 0);
+  scripts.forEach((m, i) => {
+    assert.doesNotThrow(() => new vm.Script(m[1], {filename: `dashboard-script-${i}.js`}));
+  });
+});
