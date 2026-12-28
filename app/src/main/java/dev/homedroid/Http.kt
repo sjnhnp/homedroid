@@ -29,6 +29,9 @@ class Request(
     val remote: String,
     /** On the cluster port: the SHA-256 fingerprint of the certificate the other phone presented. */
     val peer: String? = null,
+    /** The request target as sent (path and query, not decoded), for proxies that pass it on. */
+    val target: String = path,
+    val version: String = "HTTP/1.1",
 ) {
     /** True when this is the phone's own control panel; see [LoopbackTrustCore]. */
     val panel: Boolean by lazy { LoopbackTrustCore.isPanel(remote, cookie(LoopbackTrustCore.PANEL_COOKIE)) }
@@ -90,7 +93,7 @@ class Request(
         consumed = true
     }
 
-    fun json(max: Int = MAX_BODY) = bodyUpTo(max).let { JSONObject(if (it.isEmpty()) "{}" else String(it)) }
+    fun json(max: Int = MAX_BODY) = bodyUpTo(max).let { SafeJson.parse(if (it.isEmpty()) "{}" else String(it)) }
 
     fun cookie(name: String): String? = headers["cookie"]?.split(';')
         ?.map { it.trim().split('=', limit = 2) }
@@ -114,7 +117,16 @@ class Response(
     val streamAuthorized: (() -> Boolean)? = null,
     /** Runs even when sending headers fails, releasing pre-reserved stream slots. */
     val onClose: (() -> Unit)? = null,
+    /**
+     * Writes the whole response itself, status line included, and may keep reading the client
+     * (a proxied WebSocket). [status], [body] and [headers] are then unused. See [AppGate].
+     */
+    val raw: ((Socket, InputStream, OutputStream) -> Unit)? = null,
 ) {
+    /** This response with [more] headers added. */
+    fun withHeaders(more: Map<String, String>) = Response(status, body, contentType, headers + more, stream, length,
+        upgrade, upgradeAuthorized, chunked, streamAuthorized, onClose, raw)
+
     companion object {
         fun json(o: Any, status: Int = 200, headers: Map<String, String> = emptyMap()) =
             Response(status, o.toString().toByteArray(), headers = headers)
@@ -136,13 +148,24 @@ class Http(
     threads: Int = 16,
     /** The address to listen on; every interface when null. */
     private val bindAddress: java.net.InetAddress? = null,
+    /**
+     * How many connections one address may have open, or 0 for no limit, so that one that opens many and sends or
+     * reads slowly doesn't take every thread. At most a quarter of [threads]: a device often has an IPv4 and a few
+     * IPv6 addresses. Streams, terminals and proxied apps stop counting once they start, as long views are normal
+     * there (an app whose login is turned off can still be filled up that way, but only that app). Loopback isn't
+     * limited: tunnels and proxies on the phone bring everyone's requests from there.
+     */
+    private val perAddress: Int = 0,
     private val handler: (Request) -> Response,
 ) {
-    private val pool = ThreadPoolExecutor(threads, threads, 0, TimeUnit.MILLISECONDS, ArrayBlockingQueue(32))
+    init { require(perAddress * 4 <= threads) { "one address may hold at most a quarter of the threads" } }
+
+    private val pool = ThreadPoolExecutor(threads, threads, 30, TimeUnit.SECONDS, ArrayBlockingQueue(32))
+        .apply { allowCoreThreadTimeOut(true) }
     private val clients = ConcurrentHashMap.newKeySet<Socket>()
-    private val perIp = ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicInteger>()
     private val leases = Executors.newSingleThreadScheduledExecutor()
     private var socket: ServerSocket? = null
+    private val open = ConnectionLimit(perAddress)
 
     /** The port actually bound, e.g. when started on port 0. */
     val localPort get() = socket?.localPort ?: port
@@ -161,31 +184,23 @@ class Http(
                 } catch (_: IOException) {
                     break
                 }
-                val ip = client.inetAddress.hostAddress.orEmpty()
-                val counter = perIp.computeIfAbsent(ip) { java.util.concurrent.atomic.AtomicInteger(0) }
-                if (counter.incrementAndGet() > MAX_CONNS_PER_IP) {
-                    if (counter.decrementAndGet() <= 0) perIp.remove(ip, counter)
-                    runCatching { client.close() }
+                val slot = open.enter(client.inetAddress)
+                if (slot == null) {
+                    try { client.close() } catch (_: IOException) {}
                     continue
                 }
                 clients.add(client)
                 try {
                     pool.execute {
                         // An uncaught throwable on a pool thread takes down the whole app, so no
-                        // connection may end with one (but running out of memory still does).
-                        try {
-                            serve(client)
-                        } catch (e: VirtualMachineError) {
-                            throw e
-                        } catch (_: Throwable) {
-                        } finally {
-                            clients.remove(client)
-                            if (counter.decrementAndGet() <= 0) perIp.remove(ip, counter)
-                        }
+                        // connection may end with one (but running out of memory still does). A stack
+                        // overflow is only this connection's: its stack is gone once it is caught.
+                        try { serve(client, slot) } catch (e: OutOfMemoryError) { throw e } catch (_: Throwable) {
+                        } finally { slot.leave(); clients.remove(client) }
                     }
                 } catch (_: RejectedExecutionException) {
+                    slot.leave()
                     clients.remove(client)
-                    if (counter.decrementAndGet() <= 0) perIp.remove(ip, counter)
                     client.close()
                 }
             }
@@ -200,7 +215,7 @@ class Http(
         clients.clear()
     }
 
-    private fun serve(client: Socket) = client.use {
+    private fun serve(client: Socket, slot: ConnectionLimit.Slot) = client.use {
         client.soTimeout = 8_000
         val peer = (client as? javax.net.ssl.SSLSocket)?.let {
             // Android's TLS socket throws java.lang.Error, not only IOException, when a handshake fails
@@ -229,7 +244,10 @@ class Http(
         }
         // An uncaught exception on any thread would take down the whole app.
         try {
-            if (response.upgrade != null) {
+            if (response.raw != null || response.upgrade != null || response.stream != null) slot.leave()
+            if (response.raw != null) {
+                response.raw.invoke(client, input, client.getOutputStream())
+            } else if (response.upgrade != null) {
                 val out = client.getOutputStream()
                 val head = StringBuilder("HTTP/1.1 101 Switching Protocols\r\n")
                 for ((k, v) in response.headers) appendHeader(head, k, v)
@@ -280,7 +298,7 @@ class Http(
         val query = target.substringAfter('?', "").split('&').filter { it.isNotEmpty() }.associate {
             decode(it.substringBefore('=')) to decode(it.substringAfter('=', ""))
         }
-        return Request(parts[0], path, query, headers, input, length, remote, peer)
+        return Request(parts[0], path, query, headers, input, length, remote, peer, target = target, version = parts[2])
     }
 
     private fun readLine(input: InputStream, deadline: Long): String? {
@@ -377,10 +395,6 @@ class Http(
         504 -> "Gateway Timeout"
         507 -> "Insufficient Storage"
         else -> if (status >= 500) "Server Error" else "Status"
-    }
-
-    companion object {
-        private const val MAX_CONNS_PER_IP = 16
     }
 }
 
